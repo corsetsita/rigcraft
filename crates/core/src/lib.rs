@@ -1,0 +1,3662 @@
+//! The session both ProCraft apps drive: a [`CanvasSession`] takes input from the interface, builds
+//! strokes with the engine and draws them with the GPU renderer. The Android app reaches it through
+//! UniFFI's Kotlin bindings, and it draws on its own render thread straight into the app's
+//! `SurfaceView`; the desktop app calls it directly and draws each frame into its window
+//! (`host.rs`).
+//!
+//! On Android the window crosses over through two small JNI functions (`window.rs`, the crate's
+//! only unsafe code with `layer.rs`): Kotlin hands its `Surface` to `NativeWindows.acquire` and
+//! passes the id it returns to [`CanvasSession::attach_window`]. The iPad app (UniFFI's Swift
+//! bindings) hands its canvas view's `CAMetalLayer` to `acquire_layer` (`layer.rs`) the same way,
+//! and the same render thread draws into it.
+
+uniffi::setup_scaffolding!();
+
+mod activity;
+mod adjust;
+mod adjust_menu;
+mod adjusting;
+mod animation;
+mod app_log;
+mod bars;
+mod big_pictures;
+mod blend_wheel;
+mod brush_files;
+mod ipbz;
+mod brush_hold;
+mod brush_libraries;
+mod brush_library;
+mod brush_pictures;
+mod brushes;
+mod bundled;
+mod clipboard;
+mod colour;
+mod colour_blob;
+mod colour_drag;
+mod colour_models;
+mod colour_press;
+mod crop;
+mod crop_edit;
+mod cursor_turn;
+mod device;
+mod drawn_previews;
+mod filter_layers;
+mod floating;
+mod folders;
+mod frame;
+mod frame_loop;
+mod gallery;
+#[cfg(test)]
+mod gallery_kept_tests;
+mod gestures;
+mod gradients;
+mod grain_store;
+mod guide;
+mod held;
+mod history;
+mod hooks;
+mod host;
+mod hues;
+#[cfg(test)]
+mod import_tests;
+mod interface_size;
+mod kept_colours;
+mod keys;
+mod lasso_fill;
+#[cfg(target_os = "ios")]
+mod layer;
+mod layer_bundle;
+mod layer_ops;
+mod layer_store;
+mod layers;
+mod layout;
+mod liquify;
+mod liquify_steps;
+mod list_slider;
+#[cfg(test)]
+mod low_storage_tests;
+mod modes;
+mod named_layouts;
+mod open_marks;
+mod pacing;
+mod palettes;
+mod pick;
+mod pickers;
+/// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
+pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
+#[cfg(test)]
+mod heavy_tests;
+mod paper_picture;
+mod plugin_artwork;
+mod plugin_brushes;
+mod plugin_canvas;
+mod plugin_commands;
+mod plugin_file;
+mod plugin_filter;
+mod plugin_icon;
+mod plugin_layers;
+mod plugin_panel;
+mod plugin_run;
+mod plugins;
+mod pour;
+mod presets;
+mod pressure;
+mod project;
+mod projection;
+mod quick_menu;
+mod quickshape;
+mod recolor;
+mod reference_view;
+mod reference_window;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod render;
+mod reveal;
+mod run_ends;
+mod scene3d;
+mod selection;
+mod sharp;
+mod side_bar;
+mod side_slider;
+mod sound_file;
+#[cfg(test)]
+mod stack_tests;
+mod stand_ins;
+mod stock_brushes;
+mod stock_library;
+mod storage;
+mod stroke_sound;
+mod studio;
+mod surround;
+#[cfg(test)]
+mod tests;
+mod text;
+mod text_draw;
+mod text_runs;
+mod timelapse;
+mod touch;
+mod transform;
+mod turn;
+mod tween;
+mod view_look;
+#[cfg(target_os = "android")]
+mod window;
+// the iPad app's window is its layer: taken and drawn into as Android's is
+#[cfg(target_os = "ios")]
+use layer as window;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use procraft_engine::brush::Brush;
+use procraft_engine::document::Document;
+use procraft_engine::geom::Vec2;
+use procraft_engine::input::{Pointer, Sample};
+use procraft_engine::library::BrushSet;
+use procraft_engine::stroke::StrokeBuilder;
+use procraft_engine::view::View;
+use procraft_gpu::{Canvas, Gpu, SecondStroke, StrokeStyle, StrokeTool};
+
+pub use activity::{Activity, live_sessions};
+pub use adjust::{
+    ChromaticKind, GlitchKind, HalftoneKind, LiquifyBrush, LiquifyKind, NoiseKind, PerspectiveKind, SwipeAdjustment,
+};
+pub use adjust_menu::{
+    Adjustment, adjustment_groups, adjustment_label, adjustment_paintable, adjustment_pencil_amount, adjustment_swiped,
+    quick_action_adjustment,
+};
+pub use adjusting::{AdjustShown, CLONE_PUCK_RADIUS};
+pub use animation::{
+    AnimationPlayback, AnimationSettings, FrameRate, PlayStep, animation_next_step, export_fps_at, export_fps_fraction,
+    export_fps_label, frame_rate,
+};
+pub use app_log::process_line;
+pub use bars::{BarHang, BarLayout, BarPlace, BarSides, EdgeCollapse, HangSide, LayoutBar, WindowEdge, bar_layout_key};
+pub use big_pictures::{big_pictures_left, wait_for_big_pictures};
+pub use blend_wheel::{
+    BLEND_TAP_SECONDS, BlendCoast, BlendStep, blend_centred, blend_coast, blend_coast_at, blend_pull_for, blend_pulled,
+    blend_stretch, blend_tap, blend_tap_at, blend_unstretch,
+};
+pub use brush_files::BrushEngines;
+pub use brush_files::{
+    BrushFileBytes, BrushFileReading, BrushFileWriting, BrushesRead, IMPORT_CANCELLED, OTHER_BRUSH_EXTENSIONS,
+    ReadBrushes, is_brush_zip, read_any_brushes, read_brushes, read_brushes_file, read_brushes_from,
+};
+pub use brush_hold::{
+    BRUSH_DRAG_WINDOW, BRUSH_MENU_HOLD, BRUSH_TOUCH_CLOCK_TRUST, BrushHoldMove, brush_hold_move,
+    brush_menu_hold_seconds, brush_menu_wait, brush_row_slides,
+};
+pub use brush_libraries::BrushLibraryInfo;
+pub use brush_library::{BrushDrop, BrushDropOver, brush_drop_copies, brush_drop_place, prepare_brushes};
+pub use brushes::{BrushInfo, BrushSetInfo, HoverFill, RecentBrush, brush_previews_kept};
+pub use clipboard::{COPY_PIXELS_A_METRE, copy_straight, picture_png, write_copy_png};
+pub use colour::{
+    cmyk_profiles, color_profiles, colours_in_p3, convert_color, import_profile, is_cmyk_profile, set_profile_folder,
+};
+pub use colour_blob::{BlobOutline, BlobShape, ColourBlob};
+pub use colour_drag::{ColourDrag, DragStep};
+pub use colour_models::{
+    ColourModel, ColourPlace, ColourTrack, MODEL_SQUARE, OKLAB_AB, colour_model_along, colour_model_disc_key,
+    colour_model_disc_pick, colour_model_disc_picture, colour_model_disc_point, colour_model_hsv, colour_model_key,
+    colour_model_label, colour_model_letters, colour_model_of_key, colour_model_pure, colour_model_rgb,
+    colour_model_ring, colour_model_ring_hue, colour_model_ring_turn, colour_model_slid, colour_model_square_picture,
+    colour_model_square_side, colour_model_tracks, colour_models, oklab_of, oklab_of_hsv, oklab_slid, oklab_to_rgb,
+    oklab_tracks, oklab_value_slid, oklab_value_tracks,
+};
+pub use colour_press::{ColourPress, PressTurn};
+pub use crop_edit::{CropReadout, CropShown};
+pub use cursor_turn::CursorPen;
+pub use device::keep_device;
+pub use filter_layers::PluginLayerFilter;
+pub use floating::{
+    FloatingPanel, FloatingRoom, FloatingSizes, FloatingWindow, floating_at, floating_fitted, floating_kept,
+    floating_key, floating_moved, floating_read, floating_resized, floating_sizes,
+};
+pub use folders::{FOLDER_UNREACHABLE, FolderAccess, FolderBroughtIn, FolderEntry, FolderError, PlainFolderAccess};
+pub use frame::{configure, screen_profile};
+pub use gallery::{
+    ArtworkStore, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork, GalleryButton,
+    GalleryEntry, GalleryHeaderFit, GalleryPick, ZipKind, gallery_columns, gallery_header_fit, gallery_pick,
+    gallery_spring_ms, zip_file_kind,
+};
+pub use gestures::{
+    GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, Trigger, gesture_options,
+    gesture_purpose_heading, gesture_purpose_title, gesture_purposes, gesture_trigger_label,
+};
+pub use gradients::{GradientInfo, GradientStop, Gradients};
+pub use guide::{GuideInfo, GuideType, GuideUnit, SymmetryType};
+pub use history::{COLOUR_HOLD_MS, ColourHistory};
+pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_stops};
+pub use kept_colours::{COLOUR_WRITE_GAP_MS, FIRST_BRUSH_COLOUR, FIRST_MASK_COLOUR, KeptColours};
+pub use keys::{KEY_ZOOM, KeyCombo, KeyDrag, KeyShortcut, ShortcutGroup, ShortcutRow, key_shortcut, key_shortcut_list};
+pub use layer_bundle::{LayerBundle, LayerDrop};
+pub use layers::{
+    BlendModeInfo, Blocked, HiddenBy, LayerInfo, LayerOption, LayerOptionRow, LayerType, ROW_HOLD_SECONDS, RowDrop,
+    ShownRow, ThumbnailImage, blend_modes, brush_blend_modes, combine_blend_modes, grain_blend_modes, layers_for,
+    row_hold_seconds, set_layer_budget, set_resident_budget,
+};
+pub use layout::{
+    BeltShown, LayoutDock, LayoutInsets, LayoutPiece, LayoutRect, PanelLayout, PanelLayoutLook, PieceShown, PieceSizes,
+    panel_layout_key, piece_sizes,
+};
+pub use liquify::liquify_reach;
+pub use list_slider::{ListSliderTouch, list_slider_touch};
+pub use modes::{ModeButton, ModeSwitch, Modes, mode_switch, mode_switch_deselects};
+pub use named_layouts::{NamedLayouts, named_layouts_key};
+pub use open_marks::{
+    RunEnd, android_run_end, android_run_ended_short_of_memory, keep_desktop_logs_of_ended_runs, opening_ended_app,
+    opening_ended_app_said, opening_ended_app_said_after, opening_ended_app_title, opening_ended_run,
+    set_open_marks_file,
+};
+pub use palettes::{PaletteInfo, Palettes, colour_name};
+pub use pick::Pick;
+pub use pickers::{
+    disc_picture, disc_to_square, disc_to_square_point, harmony_wheel, p3_hsv_of, p3_hsv_to_rgb, rgb_to_p3_hsv,
+    square_to_disc, square_to_disc_point, triangle_picture, triangle_point, triangle_sv,
+};
+pub use plugin_canvas::{BadgeLine, PluginBadge, PluginCanvas, PluginExport, PluginKind, plugin_kind_badge};
+pub use plugin_file::read_plugin_file;
+pub use plugin_filter::PluginFilterShown;
+pub use plugin_panel::{PanelBrush, PanelPoint, PanelRow, PluginPanel};
+pub use plugin_run::set_memory_available;
+pub use plugins::{
+    InterfacePart, NoticeKind, PluginAction, PluginChoice, PluginControl, PluginFeature, PluginFileKind, PluginFolder,
+    PluginInfo, PluginMenuPlace, PluginOffer, PluginPart, PluginPicture, PluginPlace, PluginPressed, PluginSlider,
+    PluginSource, PluginSwitch, PluginTexture, Plugins, SliderLook, plugin_file_most_bytes, plugin_slider_along,
+    plugin_slider_at, plugin_slider_choice, plugin_slider_choices, plugin_slider_chosen, plugin_slider_shown,
+    plugin_slider_whole,
+};
+pub use presets::{
+    CanvasPreset, P3, SRGB, per_inch, preset_height, preset_label, preset_number, preset_width, presets_from_json,
+    presets_json, profile_chip, standard_presets,
+};
+pub use project::{
+    ArtworkInfo, Leaving, PdfBook, export_file_name, read_signature, save_failure_said, write_photo, write_signature,
+};
+pub use project::{PackageTimeLapse, artwork_plays, artwork_preview_png, package_time_lapse, preview_side};
+pub use project::{PagesOutcome, PsdOutcome, import_pages, import_psd};
+pub use quick_menu::{
+    QuickAction, QuickMenuSet, pen_button_actions, pen_button_actions_saved, pen_button_choices,
+    pen_button_plugin_actions, pen_buttons_saved, quick_action_adjusts, quick_action_label, quick_actions_listed,
+    quick_adjustments_listed, quick_menu_active_after, quick_menu_added, quick_menu_renamed, quick_menu_saved,
+    quick_menu_slots, quick_menus, quick_menus_saved,
+};
+pub use quickshape::{QuickShapeAnchor, QuickShapeInfo, QuickShapeKind};
+pub use reference_view::{
+    REFERENCE_CANVAS_FIRST, ReferenceSizes, ReferenceView, reference_canvas_side, reference_picture_point,
+    reference_picture_rect, reference_view_pinched,
+};
+pub use reference_window::{
+    ReferencePictureSize, ReferencePlace, ReferenceShows, ReferenceSize, ReferenceWindowState, reference_picture_size,
+    reference_window_first_size, reference_window_fitted, reference_window_size,
+};
+pub use run_ends::{
+    CRASH_TARGET, CrashLine, Ended, LoggedRun, RUN_CRASHED, RUN_ENDING, RUN_STARTING_AGAIN, RUN_STOPPED,
+    last_runs_in_folder, last_runs_said, log_of_run, run_end_in_folder, runs_in_log,
+};
+pub use scene3d::{
+    ModelFile, ModelInfo, ModelLight, ModelTextureFile, ModelWarning, SubmeshInfo, Turntable, model_warning_name,
+    unpack_model_artwork, zip_model_name,
+};
+pub use selection::{SelectionDisplay, SelectionJoin};
+pub use side_bar::{
+    SideBarDrag, SideBarDragState, SideBarFit, SideBarShown, side_bar_centre_key, side_bar_first_centre, side_bar_fit,
+    side_bar_kept_centre,
+};
+pub use side_slider::{
+    ShadowStep, SideSliderTap, side_slider_drag_share, side_slider_shown_percent, side_slider_tap, side_thumb_shadow,
+};
+pub use storage::{NO_ROOM, save_failure_to_tell, storage_full_writes, storage_was_full};
+pub use studio::{
+    SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
+    small_source, source_from_copy, source_from_picture, source_library, source_size,
+};
+pub use text::{TextAlignment, TextDraw, TextDrawn, TextInfo, TextRunInfo, TextSide};
+pub use text_draw::{
+    TextPicture, TextTypeface, add_system_text_fonts, add_text_font, add_text_font_file, draw_chosen_text, draw_text,
+    import_text_font, set_text_family_alias, set_text_font_folder, text_box, text_caret, text_families,
+    text_index_from_utf16, text_index_to_utf16, text_styles, text_typefaces,
+};
+pub use text_runs::TextStyleChange;
+pub use timelapse::{
+    SegmentPlan, TIME_LAPSE_FPS, TimeLapse, TimeLapseSettings, time_lapse_bits_per_pixel, time_lapse_picks,
+    time_lapse_setting_names, time_lapse_side,
+};
+pub use touch::{
+    COMPANION_ZOOM_DISTANCE, CompanionMode, Fill, GestureAction, HoverCursor, LOUPE_LIFT, PenHover, PenPreferred,
+    SelectKind, SelectTouch, SqueezePhase, TouchCommand, TouchMove, TouchSettings, TransformTouch,
+};
+pub use transform::{
+    GuideSettings, Interpolation, ScreenBox, TransformAction, TransformBox, TransformHandle, TransformKind, handle_at,
+    mesh_handle_at, screen_box, shown_mesh_points,
+};
+pub use view_look::ViewLook;
+
+/// Colour around the canvas, sRGB; and with the light interface.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const SURROUND: [f32; 3] = [37.0 / 255.0, 37.0 / 255.0, 37.0 / 255.0];
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const SURROUND_LIGHT: [f32; 3] = [206.0 / 255.0, 209.0 / 255.0, 210.0 / 255.0];
+
+/// The grid over the surround: its line colour (sRGB), and its spacing, line width (a point, its
+/// edges smoothed a third of a pixel out on a 2x screen) and top (the bar's height, none under
+/// it), in interface points. It is fixed to the glass: see [`CanvasSession::set_grid_origin`].
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const GRID_LINE: [f32; 3] = [46.0 / 255.0, 46.0 / 255.0, 46.0 / 255.0];
+/// The grid's lines with the light interface: a little darker than its surround.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const GRID_LINE_LIGHT: [f32; 3] = [202.0 / 255.0, 205.0 / 255.0, 206.0 / 255.0];
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const GRID_SPACING_PT: f32 = 16.0;
+/// The longest a read beside the frames waits for them to lay what they lay a share at a time
+/// (see [`Shared::await_frames_laid`]): past it, it lays the rest itself.
+pub(crate) const FRAMES_LAY_MOST: std::time::Duration = std::time::Duration::from_secs(3);
+/// With no frame drawn for this long, frames are taken not to be drawn (the app away, a test
+/// drawing none): nothing waits for them.
+pub(crate) const FRAMES_GONE: std::time::Duration = std::time::Duration::from_millis(250);
+/// A frame drawn this long ago, the app still showing, is taken as frames held up (the GPU behind)
+/// rather than stopped: a time-lapse frame, or a save's snapshot, still leaves their work to them
+/// rather than laying it at once (the frames and touches would wait on that too).
+pub(crate) const FRAMES_HELD_UP: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const GRID_WIDTH_PT: f32 = 4.0 / 3.0;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const GRID_TOP_PT: f32 = 44.0;
+
+/// The bands over what is not selected: their period across the window and drift (points, points
+/// a second, so a period a second), and their coverage.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const STRIPE_PERIOD_PT: f32 = 10.0;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const STRIPE_SPEED_PT: f32 = 10.0;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// How far what is behind a frosted panel is blurred (Gaussian sigma, points).
+pub(crate) const BACKDROP_SIGMA_PT: f32 = 23.5;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// How dark the bands over what is not selected are, at full selection mask visibility.
+pub(crate) const STRIPE_COVERAGE: f32 = 0.25;
+/// What is selected is multiplied by this while selecting by colour, and covered by the other
+/// while the threshold is dragged (sRGB).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const SELECTION_TINT: [f32; 3] = [1.0 / 255.0, 120.0 / 255.0, 1.0];
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const SELECTION_FILL: [f32; 3] = [50.0 / 255.0, 117.0 / 255.0, 247.0 / 255.0];
+
+/// One input sample in window pixels.
+#[derive(Clone, Copy, Debug, uniffi::Record)]
+pub struct PenSample {
+    pub x: f32,
+    pub y: f32,
+    /// 0..1 (ignored for fingers).
+    pub pressure: f32,
+    /// Radians from upright.
+    pub tilt: f32,
+    /// Radians, the direction the pen leans.
+    pub orientation: f32,
+    /// Milliseconds, the platform's event clock.
+    pub time_ms: f64,
+    /// Radians the pen's barrel is turned (a brush set to azimuth and barrel roll turns with it);
+    /// 0 for a pen that doesn't say.
+    #[uniffi(default = 0.0)]
+    pub roll: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PointerKind {
+    Finger,
+    Stylus,
+    StylusEraser,
+    Mouse,
+}
+
+/// Where `brush`'s sliders start for `tool`: where its file left them, else at the size its preview
+/// shows it, full opacity.
+pub(crate) fn starting_sliders_of(brush: &Brush, tool: ToolKind) -> Sliders {
+    if let Some(&Some([size, opacity])) = brush.sliders.get(brushes::notch_tool(tool)) {
+        return Sliders { size, opacity };
+    }
+    let curve = procraft_engine::brush::SIZE_CURVE;
+    let size = brush.setting("preview_size").clamp(0.0, 1.0).powf(1.0 / curve);
+    Sliders { size, ..DEFAULT_SLIDERS }
+}
+
+impl From<Pointer> for PointerKind {
+    fn from(p: Pointer) -> PointerKind {
+        match p {
+            Pointer::Finger => PointerKind::Finger,
+            Pointer::Stylus => PointerKind::Stylus,
+            Pointer::StylusEraser => PointerKind::StylusEraser,
+            Pointer::Mouse => PointerKind::Mouse,
+        }
+    }
+}
+
+impl From<PointerKind> for Pointer {
+    fn from(p: PointerKind) -> Pointer {
+        match p {
+            PointerKind::Finger => Pointer::Finger,
+            PointerKind::Stylus => Pointer::Stylus,
+            PointerKind::StylusEraser => Pointer::StylusEraser,
+            PointerKind::Mouse => Pointer::Mouse,
+        }
+    }
+}
+
+/// Whether `s` lies on whole screen pixels.
+fn on_whole_pixels(s: &PenSample) -> bool {
+    s.x.fract() == 0.0 && s.y.fract() == 0.0
+}
+
+/// Whether two views put the canvas in the same place, to a hundredth of a pixel.
+fn views_alike(a: &View, b: &View) -> bool {
+    let (a, b) = (a.to_screen(), b.to_screen());
+    [(a.a, b.a), (a.b, b.b), (a.c, b.c), (a.d, b.d)].iter().all(|(x, y)| (x - y).abs() <= 1e-5 * x.abs().max(1.0))
+        && (a.e - b.e).abs() <= 0.01
+        && (a.f - b.f).abs() <= 0.01
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum ToolKind {
+    Paint,
+    Erase,
+    Smudge,
+}
+
+impl ToolKind {
+    fn stroke_tool(self) -> StrokeTool {
+        match self {
+            ToolKind::Paint => StrokeTool::Paint,
+            ToolKind::Erase => StrokeTool::Erase,
+            ToolKind::Smudge => StrokeTool::Smudge,
+        }
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct CanvasInfo {
+    pub width: u32,
+    pub height: u32,
+    /// Dots per inch.
+    pub dpi: f32,
+    pub tool: ToolKind,
+    /// The current tool's sliders, 0..1.
+    pub size: f32,
+    pub opacity: f32,
+    /// The current tool's brush across at that size, canvas pixels.
+    pub brush_diameter: f32,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub zoom: f32,
+    /// Frames shown with the canvas drawn on them.
+    pub frames: u64,
+    /// Time between the last two frames, milliseconds.
+    pub frame_interval_ms: f32,
+    /// Why the canvas can't draw, if it can't.
+    pub error: Option<String>,
+    /// Changes whenever the layers or their settings change (also by undo and redo).
+    pub revision: u64,
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum MobileError {
+    #[error("window: {reason}")]
+    Window { reason: String },
+    #[error("file: {reason}")]
+    File { reason: String },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sliders {
+    size: f32,
+    opacity: f32,
+}
+
+/// What a stroke paints with besides its brush: its colours, and whether its layer's alpha is locked.
+#[derive(Clone, Copy, Debug)]
+struct StrokePaint {
+    colour: [f32; 3],
+    secondary: [f32; 3],
+    alpha_lock: bool,
+}
+
+/// A brush's sliders before they are first moved.
+const DEFAULT_SLIDERS: Sliders = Sliders { size: 0.3, opacity: 1.0 };
+
+/// How long the view takes to settle into place, and how much it gives on the way.
+const VIEW_SETTLE_SECONDS: f32 = 0.5;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const VIEW_SETTLE_DAMPING: f32 = 0.8;
+/// How long the view takes to grow back to fit, slowing to a stop.
+const VIEW_EASE_SECONDS: f32 = 0.3;
+/// How long a turn onto a right angle takes with less motion asked for.
+const REDUCED_TURN_SECONDS: f32 = 0.01;
+
+/// The view settling from `from` to `to`, begun at `start`, along `curve`.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct ViewMotion {
+    pub(crate) from: View,
+    pub(crate) to: View,
+    pub(crate) start: std::time::Instant,
+    pub(crate) curve: ViewCurve,
+}
+
+/// How a view moves into place: settling on a spring (fitting), slowing to a stop (crop), or
+/// turning about the canvas point `about`, which keeps its place on the screen, slowing to a stop
+/// along a quarter sine (a canvas let go near a right angle).
+#[derive(Clone, Copy)]
+pub(crate) enum ViewCurve {
+    Settle,
+    EaseOut(f32),
+    Turn { seconds: f32, about: Vec2 },
+}
+
+impl ViewCurve {
+    /// How far along it is `t` seconds in, and how long it takes.
+    fn at(self, t: f32) -> (f32, f32) {
+        match self {
+            ViewCurve::Settle => {
+                let spring = procraft_engine::motion::Spring::new(VIEW_SETTLE_SECONDS, VIEW_SETTLE_DAMPING);
+                (spring.at(t), spring.seconds())
+            }
+            ViewCurve::EaseOut(seconds) => (procraft_engine::motion::Bezier::ease_out(seconds).at(t), seconds),
+            ViewCurve::Turn { seconds, .. } => (procraft_engine::motion::sine_out(t, seconds), seconds),
+        }
+    }
+}
+
+impl State {
+    /// The canvas takes the paper the plugins give now, if it is made yet.
+    pub(crate) fn apply_paper(&mut self) {
+        if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
+            canvas.set_paper(gpu, self.plugin_paper.as_ref());
+        }
+    }
+
+    /// What the window shows the canvas through: the plugins' look, then the grey view's.
+    pub(crate) fn shown_look(&self) -> Option<ViewLook> {
+        let grey = self.grey_view.then_some(procraft_gpu::GREY_LOOK);
+        match (self.plugin_look, grey) {
+            (Some(look), Some(grey)) => Some(crate::view_look::then(&look, &grey)),
+            (look, grey) => look.or(grey),
+        }
+    }
+
+    /// Moves the view on to where its settling has got by now; true while it is still moving.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn step_view_motion(&mut self) -> bool {
+        let Some(m) = self.view_motion else { return false };
+        let t = m.start.elapsed().as_secs_f32();
+        let (along, seconds) = m.curve.at(t);
+        // there, exactly where it was going
+        if t >= seconds {
+            self.view = Some(m.to);
+            self.view_motion = None;
+            return false;
+        }
+        let centre = match m.curve {
+            ViewCurve::Turn { about, .. } => about,
+            _ => Vec2::new(self.doc.width() as f32 / 2.0, self.doc.height() as f32 / 2.0),
+        };
+        self.view = Some(View::between(&m.from, &m.to, centre, along));
+        true
+    }
+}
+
+/// The quarter turns clockwise (0 to 3) nearest a turn of `angle` radians clockwise on screen, as an
+/// artwork is kept turned: halfway (45 degrees off) goes to upright or upside down. None if it is
+/// no angle.
+pub(crate) fn nearest_quarter_turns(angle: f32) -> Option<u8> {
+    angle.is_finite().then(|| ((angle / std::f32::consts::FRAC_PI_2).round_ties_even() as i32).rem_euclid(4) as u8)
+}
+
+pub(crate) struct State {
+    pub(crate) doc: Document,
+    /// Fitted once the window's size is known.
+    pub(crate) view: Option<View>,
+    /// The view settling from one place to another (fitting the canvas), stepped each frame.
+    pub(crate) view_motion: Option<ViewMotion>,
+    /// A mouse dragged with a key held, moving the view (keys.rs).
+    pub(crate) key_drag: Option<keys::KeyDragging>,
+    pub(crate) window_size: (u32, u32),
+    pub(crate) reconfigure: bool,
+    /// Whether the window's surface may be wide colour (Display P3) at all: the app turns it off
+    /// for a screen that shows it wrongly. On until told.
+    pub(crate) wide_colour_allowed: bool,
+    tool: ToolKind,
+    /// The tool chosen before this one (not one a stroke only borrowed).
+    previous_tool: Option<ToolKind>,
+    /// The app's own smoothing and pressure, on top of every brush's.
+    pub(crate) input: procraft_engine::stroke::InputSettings,
+    /// Selection mask visibility, 0..1: how strongly what is not selected is banded.
+    pub(crate) selection_visibility: f32,
+    /// Brush scaling relative to the screen: the brush keeps its size on the screen as the canvas
+    /// zooms (else it keeps its size on the canvas).
+    pub(crate) brush_on_screen: bool,
+    /// What samples go through on their way to a stroke, if anything.
+    pub(crate) hooks: Option<Arc<hooks::Hooks>>,
+    /// A plugin's own artwork shown here, if this session shows one: its strokes go to it.
+    pub(crate) plugin_artwork: Option<plugin_artwork::PluginArtwork>,
+    /// Opened from a folder holding a plugin's artwork: its kind and its data, until the app opens
+    /// it with its plugin.
+    pub(crate) plugin_opened: Option<plugin_artwork::PluginOpened>,
+    /// The picker plugin's picture, compiled for this session's GPU: whose it is, its code and the
+    /// keys it reads its controls by.
+    pub(crate) picker_program: Option<PickerProgram>,
+    /// When the stroke's input was last heard, for a sound plugin.
+    pub(crate) sound_heard: Option<std::time::Instant>,
+    /// Where the pen last hovered (window pixels) and when, for the spray can's rattle.
+    pub(crate) sound_hover: Option<(procraft_engine::geom::Vec2, std::time::Instant)>,
+    /// Crops kept for undo: the canvas and document from before; and one undone, for redo, with
+    /// the steps the canvas then put back had made (redo only while that hasn't changed).
+    crop_undo: Option<(Box<Canvas>, Document)>,
+    crop_redo: Option<(Box<Canvas>, Document, u64)>,
+    /// The text layer being edited, the document as the edit began, and the width changes made
+    /// inside it.
+    text_edit: Option<text::TextEdit>,
+    /// Where the edit last drew its text into the layer (none: not yet, on a layer already there,
+    /// so the next draw takes the whole layer).
+    text_drawn: Option<procraft_engine::geom::IRect>,
+    /// The steps finished text edits made (by [`Canvas::undo_step`]'s numbering) and their layers:
+    /// undo and redo of one go back to editing that text.
+    pub(crate) text_steps: Vec<(u64, procraft_engine::document::LayerId)>,
+    /// The stroke being drawn on a plugin's layer, recorded as it goes.
+    pub(crate) recording: Option<plugin_layers::Recording>,
+    /// The changes strokes made to plugins' layers' data, by the step each made, for undo and redo;
+    /// and the data last cut in pieces for them, and its pieces.
+    pub(crate) layer_steps: Vec<plugin_layers::LayerStep>,
+    pub(crate) last_cut: Option<(procraft_engine::document::LayerId, Arc<Vec<u8>>, plugin_layers::Pieces)>,
+    /// Plugins' layers as their items were last laid: where each item reached, so an edit lays
+    /// again only what it changes.
+    pub(crate) laid: std::collections::HashMap<procraft_engine::document::LayerId, plugin_layers::Laid>,
+    /// How many times plugins' layers were laid again whole, and how many times only in part.
+    pub(crate) lays: [u64; 2],
+    /// Plugins' layers' items as their plugins last gave them to draw, for asking again; and how
+    /// many times a plugin was asked.
+    pub(crate) drawn_items: std::cell::RefCell<Vec<plugin_layers::DrawnItems>>,
+    pub(crate) items_asked: std::cell::Cell<u64>,
+    /// Plugins' layers drawn sharp over the canvas when zoomed in.
+    pub(crate) sharp: sharp::Sharp,
+    /// While items are laid on the sharp picture's canvas: canvas pixels to its pixels.
+    pub(crate) lay_to: Option<procraft_engine::geom::Affine>,
+    /// Plugins' layers whose data couldn't be read (or their plugin couldn't take it): they take no
+    /// strokes, and their data files are left as they are.
+    pub(crate) layer_data_unread: std::collections::HashSet<procraft_engine::document::LayerId>,
+    /// A colour dropped on the canvas whose threshold can still change.
+    pub(crate) pour: Option<pour::Pour>,
+    /// A dropped colour's fill spreading in, while it does.
+    pub(crate) reveal: Option<reveal::Reveal>,
+    /// The system asks for less motion: a dropped colour's fill shows at once.
+    pub(crate) reduce_motion: bool,
+    /// Recolor, while it is on.
+    pub(crate) recolor: Option<recolor::Recolor>,
+    /// The library in use as the user has it, and as it ships; the libraries.
+    library: Vec<brush_library::LibrarySet>,
+    pub(crate) libraries: brush_libraries::Libraries,
+    shipped: Arc<Vec<BrushSet>>,
+    /// When the library is empty (never, but never panic).
+    fallback: Brush,
+    /// The brush each tool uses: (set, brush) in the library.
+    paint_brush: (usize, usize),
+    erase_brush: (usize, usize),
+    smudge_brush: (usize, usize),
+    /// Each set's last chosen brush, (set, brush) in the library, the latest choice last.
+    set_choices: Vec<(usize, usize)>,
+    /// The Recent set: the brushes last painted with (at most [`RECENT_BRUSHES`], the latest
+    /// last) and those pinned there (in the order they were pinned), by place in the library.
+    recent_brushes: Vec<(usize, usize)>,
+    pinned_brushes: Vec<(usize, usize)>,
+    /// The brushes QuickMenu buttons are set to, each by a key the button keeps (never 0).
+    quick_brushes: Vec<(u64, (usize, usize))>,
+    /// Each brush's sliders, per tool.
+    sliders: HashMap<(ToolKind, usize, usize), Sliders>,
+    /// Strokes started, to seed each one's randomness.
+    strokes: u32,
+    /// The small canvas brush previews are drawn on.
+    preview: Option<(Box<Canvas>, Document)>,
+    /// Sample strokes drawn already, kept by what they were drawn from.
+    drawn_previews: drawn_previews::DrawnPreviews,
+    color: [f32; 3],
+    /// The secondary colour, for secondary colour dynamics.
+    secondary: [f32; 3],
+    /// The app's colour history, which paint strokes add to.
+    colour_history: Option<std::sync::Arc<ColourHistory>>,
+    stroke: Option<Box<StrokeBuilder>>,
+    /// The open stroke's second, a dual brush's (drawn along the same input).
+    second: Option<Box<StrokeBuilder>>,
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) gpu: Option<Gpu>,
+    /// The canvas, on the heap as everywhere one is kept: a canvas takes some 16 KB, and this
+    /// state, moved whole as a session is made, once took more than a dispatch queue's thread has.
+    pub(crate) canvas: Option<Box<Canvas>>,
+    pub(crate) needs_frame: bool,
+    /// A frame wanted at this time, not before: the selection's bands drift slowly, so a frame
+    /// shows them moved only every so often (a pixel at a time).
+    pub(crate) frame_due: Option<std::time::Instant>,
+    /// The least time between the beginnings of two frames: a little under the screen's refresh
+    /// period, once the app has said what that is (see [`CanvasSession::set_refresh_rate`]).
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+    pub(crate) frame_spacing: Option<std::time::Duration>,
+    /// Frames wait (the canvas is being redrawn a stroke at a time, as the brush studio's pad is
+    /// when its brush changes), and one was asked for meanwhile.
+    pub(crate) holding_frames: bool,
+    pub(crate) frame_held: bool,
+    pub(crate) stop: bool,
+    /// The app is away (in the background, or its window out of sight): nothing is drawn, and the
+    /// autosave rests, until it shows again.
+    pub(crate) hidden: bool,
+    /// Project canvas: the second display's size, and that its thread should end.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) projection_size: (u32, u32),
+    pub(crate) projection_stop: bool,
+    pub(crate) frames: u64,
+    /// When a frame was last drawn: a read beside the frames waits for them to lay what they lay a
+    /// share at a time only while they are being drawn (see [`Shared::await_frames_laid`]).
+    pub(crate) frame_drawn_at: Option<std::time::Instant>,
+    /// A time-lapse frame asked for while frames are drawn, for this time-lapse: the frame that
+    /// has laid what the frames lay a share at a time takes its picture (see
+    /// [`State::take_lapse_picture`]).
+    pub(crate) lapse_wanted: Option<Arc<crate::timelapse::TimeLapse>>,
+    /// Keeps the time-lapse frames taken, in order, off the thread that took them.
+    pub(crate) lapse_keeper: crate::timelapse::FrameKeeper,
+    /// The drawing pad's strokes as drawn (pointer and input), drawn again when the brush changes;
+    /// `None` on a canvas that keeps none.
+    pub(crate) pad_strokes: Option<Vec<(PointerKind, Vec<PenSample>)>>,
+    /// The open stroke's brush engine wanting the pen again while it holds still (an airbrush):
+    /// every how many ms, the pen as it last was, and when next.
+    pub(crate) airbrush: Option<(f64, PenSample, f64)>,
+    /// What runs ahead of the open stroke (its tip, or the path on to the input) as its last
+    /// samples left it, still to be drawn: left by them while the platform predicts input
+    /// (`predicting`), as the prediction that follows draws it again; drawn at the next frame if
+    /// none came (see [`State::draw_ahead`]).
+    pub(crate) ahead: bool,
+    /// The platform's newest prediction of where the input goes next (canvas pixels), drawn ahead
+    /// of the stroke at the next frame (see [`State::draw_ahead`]); none since the samples after it.
+    pub(crate) ahead_of: Vec<Sample>,
+    /// The platform sends predicted input after the stroke's samples.
+    pub(crate) predicting: bool,
+    /// The open stroke's pressure as plugins give it.
+    pub(crate) pressing: pressure::Pressing,
+    /// The open stroke filling what it encloses, as a plugin said it does.
+    pub(crate) filling: Option<Box<lasso_fill::Filling>>,
+    /// The open stroke's brush engine, as it is told the colours under the dabs it asks about.
+    pub(crate) engine_asking: plugin_brushes::Asking,
+    /// Brush files' grains at their own size.
+    pub(crate) grain_store: grain_store::GrainStore,
+    /// Where the library was last kept or read whole, and what it held then (see
+    /// `brush_library::Images::Told`): kept again only once that changes.
+    pub(crate) library_kept: Option<(std::path::PathBuf, u64)>,
+    /// Plugins' changes in progress (an action's or a panel touch's): while any is, no stroke
+    /// begins and undo and redo wait, or they would join its step.
+    pub(crate) plugin_stepping: u32,
+    /// The brush a plugin's brush studio edits (set, index), while it is open; and whether a plugin
+    /// changed a brush, or gave the library a set, since the app last asked.
+    pub(crate) engine_studio: Option<(usize, usize)>,
+    pub(crate) brushes_changed: bool,
+    /// The pad shows only its sample scribble: a stroke of one's own takes it away.
+    pub(crate) pad_sample: bool,
+    /// The pad drawn as a sphere, the flat pad's strokes set aside meanwhile.
+    pub(crate) sphere: Option<crate::studio::SpherePad>,
+    pub(crate) frame_interval_ms: f32,
+    pub(crate) error: Option<String>,
+    /// Window pixels per point at the screen's density: the canvas and gestures go by it.
+    pub(crate) display_scale: f32,
+    /// How big the interface shows beside that (1: as measured).
+    pub(crate) interface_size: f32,
+    /// The canvas shown in perceptual greys (the window's view only).
+    pub(crate) grey_view: bool,
+    /// The look the plugins on the view look's hook show the canvas through (the window's view
+    /// only), as they said when the session last took them up.
+    pub(crate) plugin_look: Option<ViewLook>,
+    /// How much the plugins on the dimming hook dim the layers but the current one (the window's
+    /// view only, 0 to 1), as they said then.
+    pub(crate) plugin_dim: f32,
+    /// The paper a plugin on the paper's hook gives, as it said then.
+    pub(crate) plugin_paper: Option<procraft_gpu::CanvasPaper>,
+    /// The set of brushes each plugin on holds, by its id, as the session last took them up (none
+    /// until it is told the plugins), and the folder the brushes were opened from (none until they
+    /// are): the library is given each set once it is open, and a set given goes again with the
+    /// switch it comes under (see [`CanvasSession::give_plugin_sets`]).
+    pub(crate) plugin_sets: Option<Vec<(String, std::sync::Arc<[u8]>)>>,
+    pub(crate) brushes_dir: Option<std::path::PathBuf>,
+    /// The tile of the picture a plugin's paper is, made again only as its file changes.
+    pub(crate) paper_picture: Option<std::sync::Arc<paper_picture::PaperPicture>>,
+    /// The colour round the canvas a plugin gives (sRGB 0..1), and the picture shown there in place
+    /// of the grid (interface 11), as they said then.
+    pub(crate) plugin_surround: Option<[f32; 3]>,
+    pub(crate) surround_picture: Option<std::sync::Arc<surround::SurroundPicture>>,
+    /// The values of plugins' controls kept with the artwork, by their keys, saved with it.
+    pub(crate) plugin_values: std::collections::BTreeMap<String, f32>,
+    /// The Reference windows opened besides the artwork's own, kept with it as its own is.
+    pub(crate) more_references: Vec<crate::reference_window::MoreReference>,
+    /// The picture the Reference windows showed of the canvas last: the edits and the size it was
+    /// read at, and it ([`CanvasSession::reference_canvas`]).
+    pub(crate) reference_canvas: Option<(u64, u32, Arc<crate::ThumbnailImage>)>,
+    /// The eyedropper picks from the current layer alone, not the canvas as composited.
+    /// Where the middle of one of the surround grid's lines is, across and down (window pixels);
+    /// none given, half a point in from the top-left corner.
+    grid_origin: Option<[f32; 2]>,
+    /// The light interface: a light surround and grid.
+    light: bool,
+    /// The document before a continuous change (a slider drag) began.
+    pending_doc: Option<Document>,
+    /// What undo calls that change.
+    pending_name: Option<String>,
+    /// The artwork's title.
+    pub(crate) name: String,
+    /// What the artwork keeps about itself: when it was made, strokes, time spent, its author.
+    pub(crate) info: project::ArtworkInfo,
+    /// Since when time on the artwork counts, while it does (see [`CanvasSession::set_tracking`]):
+    /// not yet in `info`.
+    pub(crate) tracking_since: Option<std::time::Instant>,
+    /// Saved layer pixels waiting for the canvas (an opened artwork before it is shown).
+    pub(crate) pending_pixels: Vec<(procraft_engine::document::LayerId, project::Opened)>,
+    /// The layers' stores as their files were opened, put on the canvas as it is made (see
+    /// `layer_store.rs`).
+    pub(crate) pending_stores: Vec<(procraft_engine::document::LayerId, Vec<u8>)>,
+    /// The canvas couldn't be made from these pixels (a failure elsewhere doesn't stop the next try).
+    pub(crate) canvas_failed: bool,
+    /// The artwork opened from its folder, noted as being opened until it shows, its canvas fails
+    /// (told), or the session goes: one the app ended while opening is told when next picked.
+    pub(crate) open_mark: Option<open_marks::Mark>,
+    /// Layers whose saved files couldn't be read (shown empty): a save leaves each file as it is
+    /// until the layer is painted on, and then keeps the file aside before writing the new one.
+    pub(crate) unreadable: std::collections::HashSet<procraft_engine::document::LayerId>,
+    /// Those of them not told of yet (see [`CanvasSession::take_failure`]).
+    pub(crate) unreadable_untold: Vec<procraft_engine::document::LayerId>,
+    /// Let go of (see [`CanvasSession::release_canvas`]): no canvas is made again.
+    pub(crate) closed: bool,
+    /// A model open to paint on, in place of the flat canvas (the document is its current
+    /// texture set's).
+    pub(crate) scene: Option<Box<scene3d::Scene>>,
+    /// A selection drawn on a model reaches every surface under it, not only the nearest.
+    pub(crate) x_ray: bool,
+    /// What fitting the canvas keeps clear of (left, top, right, bottom, window pixels).
+    fit_insets: [f32; 4],
+    /// What the panels docked against the window's edges take from the drawing area (left, top,
+    /// right, bottom, window pixels): fitting keeps clear of it too.
+    room_insets: [f32; 4],
+    /// Frosted panels open over the canvas: left, top, right, bottom and corner radius (window
+    /// pixels).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) backdrops: Vec<[f32; 6]>,
+    /// Where the glass over the canvas is thin (the side bar's slider tracks), the same way.
+    pub(crate) backdrop_windows: Vec<[f32; 6]>,
+    /// How the gallery shows the artwork: turned this many quarter turns clockwise, as its canvas
+    /// was left (kept with it).
+    pub(crate) turns: u8,
+    /// How far the view has turned with the window as the device turned (radians), the canvas
+    /// staying put on the glass: not a turn of the canvas, so the gallery's turn leaves it out.
+    pub(crate) screen_follow: f32,
+    /// The gallery's turn follows the canvas's (Canvas Orientation Memory); else it stays.
+    pub(crate) turns_follow_view: bool,
+    /// The Reference window as the artwork keeps it, and its imported picture (a PNG, upright):
+    /// apart from the document, so that undoing never moves it.
+    pub(crate) reference_window: procraft_engine::reference_window::ReferenceWindow,
+    pub(crate) reference_picture: Option<Arc<Vec<u8>>>,
+    pub(crate) revision: u64,
+    /// The open transform, how its handles act and how it resamples.
+    transform: Option<procraft_engine::transform::Transform>,
+    /// A plugin's layer being transformed: the layer and the ids of the items moving, which are
+    /// moved as items as it ends; and whether its pixels were as its items were last laid as it
+    /// began (the transform puts them back so before they move).
+    transform_items: Option<(procraft_engine::document::LayerId, Vec<u32>, bool)>,
+    transform_mode: procraft_engine::transform::TransformMode,
+    interpolation: transform::Interpolation,
+    transform_guides: transform::GuideSettings,
+    /// An open transform's layers, while what its box snaps onto (the other layers' bounds) isn't
+    /// found yet: snapping was off as it began; found when snapping comes on.
+    snap_pending: Option<Vec<procraft_engine::document::LayerId>>,
+    /// What is selected, if anything, and selections kept to load again.
+    selection: Option<procraft_engine::selection::Mask>,
+    saved_selections: Vec<procraft_engine::selection::Mask>,
+    pub(crate) selection_display: selection::SelectionDisplay,
+    /// The table showing a canvas with a profile of its own on the screen, and what it was made for.
+    pub(crate) display_lut: Option<((usize, procraft_engine::profile::Profile), procraft_gpu::DisplayLut)>,
+    /// While a colour selection's threshold is dragged: the selection before it, and the layer read once.
+    selection_before: Option<Option<procraft_engine::selection::Mask>>,
+    colour_source: Option<selection::ColourSource>,
+    /// An adjustment is open on the current layer, and what it last drew.
+    adjusting: bool,
+    /// The open adjustment's values, as the apps show them (adjusting.rs).
+    adjust: adjusting::Adjusting,
+    filters: plugin_filter::Filters,
+    /// Filter layers' filters: what the plugins on offer, and what the canvas was given.
+    filter_layers: filter_layers::FilterLayers,
+    /// Crop and Resize as it is edited.
+    crop_edit: crop_edit::CropEdit,
+    last_filter: Option<procraft_gpu::Filter>,
+    /// The liquify brush as it goes.
+    liquify: liquify::LiquifyRun,
+    /// Liquify's undo steps while it is open, and the last closed, set aside to come back; and
+    /// whether the end under way sets it aside without keeping its work (undone past its first step).
+    liquify_steps: liquify_steps::Steps,
+    liquify_kept: Option<liquify_steps::Kept>,
+    liquify_set_aside: bool,
+    /// The brush studio is open on this (set, brush), and the brush as it opened.
+    studio: Option<((usize, usize), Brush)>,
+    /// It shows a dual brush's second, not its first.
+    studio_second: bool,
+    /// The adjustment is painted on (Pencil); cloning, from where, and by how far once it starts.
+    pencil: bool,
+    cloning: bool,
+    /// Leaving an adjustment makes the steps made in it (Pencil and clone strokes) one.
+    simplified_undos: bool,
+    /// The clone brush's sliders (it is the soft airbrush).
+    clone_sliders: Sliders,
+    clone_source: Option<Vec2>,
+    clone_offset: Option<Vec2>,
+    /// The selection before the feather popover softened it, and the room its feathering works
+    /// in (kept while the popover is open, so each step doesn't ask the system for it again).
+    feather_base: Option<(procraft_engine::selection::Mask, Vec<f32>)>,
+    /// The feather's slider is held: the line where the selection fades out shows.
+    feather_edge: bool,
+    /// The shapes joined to the selection while the selection tool has been open (canvas pixels,
+    /// each a closed path), which it shows dashed; gone as it closes or the selection goes.
+    selection_outlines: Vec<Vec<Vec2>>,
+    /// The last drag step on the box (window point, when), for its speed.
+    last_drag: Option<(Vec2, std::time::Instant)>,
+    /// The stroke being drawn as input (canvas points), for QuickShape,
+    /// and the shape it snapped to while that is shown.
+    drawn: Vec<Vec2>,
+    /// How long it was on the move, and when it was last heard from (milliseconds).
+    drawn_moving: f64,
+    drawn_at: f64,
+    /// Its input as the stroke took it, for a shape to go back to.
+    drawn_samples: Vec<Sample>,
+    shape: Option<Box<quickshape::ShapeEdit>>,
+    /// The open stroke as it began, and the last stroke kept, for QuickShape afterwards.
+    began: Option<Box<quickshape::LastStroke>>,
+    last_stroke: Option<Box<quickshape::LastStroke>>,
+    /// The last shape kept, which undo gives back the stroke it was made of; and the shape whose
+    /// stroke that gave back, which redo makes a shape again.
+    kept_shape: Option<Box<quickshape::KeptShape>>,
+    unkept_shape: Option<Box<quickshape::KeptShape>>,
+    /// Strokes follow the drawing guide even where drawing assist is off (□ held down).
+    force_assist: bool,
+    /// Where the stroke began (canvas pixels), for assisted drawing; the guide and view as the
+    /// guide editor opened.
+    assist_from: Option<Vec2>,
+    /// The direction (radians) an assisted stroke is kept to, once it has gone far enough to
+    /// tell: chosen then and kept to its end, so a wavering hand doesn't switch it.
+    assist_angle: Option<f32>,
+    pub(crate) guide_before: Option<(procraft_engine::guide::Guide, Option<View>)>,
+}
+
+impl State {
+    /// Whether frames are being drawn: one was in the last [`FRAMES_HELD_UP`], and the app isn't
+    /// away.
+    pub(crate) fn frames_drawn(&self) -> bool {
+        !self.hidden && self.frame_drawn_at.is_some_and(|at| at.elapsed() < FRAMES_HELD_UP)
+    }
+
+    /// Whether the frames, being drawn, have work to lay a share at a time (see
+    /// [`procraft_gpu::Canvas::lays_over_frames`]).
+    pub(crate) fn frames_laying(&self) -> bool {
+        self.frame_drawn_at.is_some_and(|at| at.elapsed() < FRAMES_GONE)
+            && self.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames)
+    }
+
+    /// Window pixels per point of what the interface draws, its handles over the canvas too.
+    pub(crate) fn interface_scale(&self) -> f32 {
+        self.display_scale * self.interface_size
+    }
+
+    /// The surround's grid in window pixels, shifted by `by` (where the window's corner lands on
+    /// the target).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn surround_grid(&self, by: Vec2) -> procraft_gpu::SurroundGrid {
+        let s = self.display_scale;
+        let [x, y] = self.grid_origin.unwrap_or([0.5 * s, 0.5 * s]);
+        procraft_gpu::SurroundGrid {
+            spacing: GRID_SPACING_PT * s,
+            origin: [x + by.x, y + by.y],
+            top: GRID_TOP_PT * self.interface_scale() + by.y,
+            width: GRID_WIDTH_PT * s,
+            color: if self.light { GRID_LINE_LIGHT } else { GRID_LINE },
+            // a plugin's picture covering the window in place of the lines
+            picture: self.surround_picture.as_ref().map(|p| surround::cover(self.window_size, (p.width, p.height), by)),
+        }
+    }
+
+    /// The colour around the canvas: a plugin's (the colour hook's surround), else the
+    /// interface's own.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn surround(&self) -> [f32; 3] {
+        self.plugin_surround.unwrap_or(if self.light { SURROUND_LIGHT } else { SURROUND })
+    }
+
+    /// Places the canvas in the window the first time: fitted, turned as the gallery shows it (its
+    /// zoom and place from before are not kept).
+    pub(crate) fn place_view(&mut self) {
+        if self.view.is_none() {
+            self.screen_follow = 0.0;
+            self.view = Some(self.fitted_view());
+        }
+    }
+
+    /// The quarter turns clockwise the gallery shows the artwork turned by, as it would be kept
+    /// now: with Canvas Orientation Memory, the nearest to how its canvas is turned (less what the
+    /// view turned with the screen as the device turned); else, or a model, as it was.
+    pub(crate) fn shown_turns(&self) -> u8 {
+        if self.scene.is_some() {
+            return 0;
+        }
+        // while the guide editor is open, as it was before it
+        let view = self.guide_before.as_ref().map_or(self.view, |(_, before)| *before);
+        match view {
+            Some(v) if self.turns_follow_view => {
+                let m = v.to_screen();
+                // its down axis gives its turn whether or not it is mirrored
+                nearest_quarter_turns((-m.c).atan2(m.d) - self.screen_follow).unwrap_or(self.turns)
+            }
+            _ => self.turns,
+        }
+    }
+
+    /// The whole canvas fitted in the window, clear of the insets, turned by the right angle the
+    /// view is nearest (fitting straightens a turned canvas, but keeps it on its side if it is);
+    /// before it is shown, as the gallery shows it.
+    pub(crate) fn fitted_view(&self) -> View {
+        let turns = self.view.map_or(i32::from(self.turns), |v| v.quarter_turns());
+        // in the guide editor, the whole window (behind its bars)
+        let insets = if self.guide_before.is_some() { [0.0; 4] } else { self.kept_clear() };
+        View::fit_turned((self.doc.width(), self.doc.height()), self.window_size, insets, turns)
+    }
+
+    /// What fitting the canvas keeps clear of: the interface's (with Fit Canvas Inside Interface on)
+    /// and the panels' docked against the edges, the more of the two on each side.
+    pub(crate) fn kept_clear(&self) -> [f32; 4] {
+        let mut insets = self.fit_insets;
+        for (inset, room) in insets.iter_mut().zip(self.room_insets) {
+            *inset = inset.max(room);
+        }
+        insets
+    }
+
+    /// Finishes an open stroke.
+    fn finish_stroke(&mut self) {
+        // a stroke filling what it encloses fills it
+        if self.end_fill(&[]) {
+            return;
+        }
+        // a shape kept as it shows, moved since the last frame or not
+        self.draw_moved_shape();
+        let shape = self.shape.take();
+        // a stroke on a model ends there, as the pen lifting would end it
+        if self.scene_shown() && self.scene.as_ref().is_some_and(|s| s.stroking) {
+            self.scene_stroke_add(&[], true);
+            return;
+        }
+        // one on a plugin's layer goes to the plugin as it ends (made a shape, as that: its geometry
+        // kept, laid along its outline); undo takes it back whole, not to the stroke it was
+        if let Some(mut recording) = self.recording.take()
+            && let Some(open) = self.stroke.take().map(|b| *b)
+        {
+            if let Some(edit) = &shape {
+                let (kind, nodes) = edit.geometry();
+                recording.made_shape(&edit.samples(), kind, &nodes);
+            }
+            let second = self.second.take().map(|b| *b);
+            self.end_recorded(recording, open, second);
+            return;
+        }
+        if let (Some(open), Some(canvas)) = (self.stroke.take(), self.canvas.as_mut()) {
+            close_stroke(canvas, *open, self.second.take().map(|b| *b), &self.doc.stroke_guide());
+            self.bake_painted_on();
+        }
+        self.note_kept_shape(shape);
+    }
+
+    /// Ends a continuous change still open (a slider drag, a transform): it becomes one undo step.
+    fn settle(&mut self) {
+        self.end_transform(true);
+        self.end_adjustment(true);
+        let name = self.pending_name.take();
+        if let (Some(before), Some(canvas)) = (self.pending_doc.take(), self.canvas.as_mut()) {
+            if name.as_deref() == Some(layers::BLEND_MODE_STEP) && before == self.doc {
+                return;
+            }
+            if let Some(name) = name {
+                canvas.name_next_step(&name);
+            }
+            canvas.record_document(before);
+        }
+    }
+
+    /// Runs the queued canvas work now (without drawing), so the document already reflects an
+    /// undo or redo when the call returns.
+    fn flush(&mut self) {
+        // what filter layers run, before they are drawn
+        self.give_layer_filters();
+        if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
+            canvas.render(gpu, &mut self.doc, None);
+        }
+    }
+
+    /// The (set, brush) `tool` uses.
+    fn brush_ref(&self, tool: ToolKind) -> (usize, usize) {
+        match tool {
+            ToolKind::Paint => self.paint_brush,
+            ToolKind::Erase => self.erase_brush,
+            ToolKind::Smudge => self.smudge_brush,
+        }
+    }
+
+    /// What brush sizes are multiplied by: 1 relative to the canvas; relative to the screen, the
+    /// canvas fitted to the window over the zoom now, so a brush looks the same size at any zoom.
+    fn brush_scale(&self) -> f32 {
+        if !self.brush_on_screen {
+            return 1.0;
+        }
+        let fit = View::fit((self.doc.width(), self.doc.height()), self.window_size).zoom();
+        let zoom = self.view.map_or(fit, |v| v.zoom());
+        if zoom > 0.0 && fit.is_finite() { (fit / zoom).clamp(0.01, 100.0) } else { 1.0 }
+    }
+
+    fn brush(&self, tool: ToolKind) -> &Brush {
+        let (set, index) = self.brush_ref(tool);
+        self.library.get(set).and_then(|s| s.brushes.get(index)).unwrap_or(&self.fallback)
+    }
+
+    /// The brush a stroke of `tool` on `layer` uses, its style, and its diameter at the size
+    /// slider (canvas pixels, before the brush scale).
+    pub(crate) fn stroke_brush(
+        &mut self,
+        tool: ToolKind,
+        layer: procraft_engine::document::LayerId,
+    ) -> (Brush, StrokeStyle, f32) {
+        let paint = StrokePaint {
+            colour: self.color,
+            secondary: self.secondary,
+            alpha_lock: self.doc.layer(layer).is_some_and(|l| l.alpha_lock),
+        };
+        let preview = self.pad_strokes.is_some();
+        self.stroke_brush_from(self.brush(tool).clone(), self.sliders(tool), tool, paint, preview)
+    }
+
+    /// [`State::stroke_brush`] for `brush` at `sliders`, painting as `paint` says (`preview`: on the
+    /// brush studio's pad).
+    pub(crate) fn stroke_brush_from(
+        &mut self,
+        brush: Brush,
+        sliders: Sliders,
+        tool: ToolKind,
+        paint: StrokePaint,
+        preview: bool,
+    ) -> (Brush, StrokeStyle, f32) {
+        let mut brush = brush;
+        brush.touch_opacity = sliders.opacity.clamp(0.0, 1.0);
+        // a blending brush's opacity lightens each stamp, as its flow does, so its strokes still
+        // build up to full; a glaze's caps the stroke
+        let opacity = if brush.blends() && matches!(tool.stroke_tool(), StrokeTool::Paint | StrokeTool::Erase) {
+            brush.flow *= sliders.opacity.clamp(0.0, 1.0).powf(procraft_engine::brush::FLOW_POWER);
+            1.0
+        } else {
+            brush.opacity(sliders.opacity)
+        };
+        let diameter = brush.diameter(sliders.size);
+        let mut style = StrokeStyle::for_brush(&brush, tool.stroke_tool(), paint.colour, opacity, paint.alpha_lock);
+        style.secondary = paint.secondary;
+        style.preview = preview;
+        style.wetness = StrokeStyle::wetness_at(sliders.opacity);
+        // (any picture not drawn ahead drawn now, side by side)
+        crate::brushes::draw_pictures(&brush);
+        if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
+            canvas.use_sources(gpu, &mut style, &brush);
+        }
+        self.use_full_grain(&mut style, &brush);
+        self.use_full_shape(&mut style, &brush);
+        self.use_big_pictures(&mut style, &brush, diameter);
+        (brush, style, diameter)
+    }
+
+    /// `style` reads `brush`'s shape and grain, ours, from their big pictures for a stamp
+    /// `diameter` canvas pixels across (its grain's tile from that) bigger than brushes hold them,
+    /// if those are made: none is drawn here (see `big_pictures.rs`). A brush file's own big images
+    /// go their own way.
+    fn use_big_pictures(&mut self, style: &mut StrokeStyle, brush: &Brush, diameter: f32) {
+        use crate::big_pictures::{grain_of, grain_tile, past_held, ready, shape_of};
+        if self.canvas.is_none() || self.gpu.is_none() {
+            return;
+        }
+        let shape = (style.full_shape.is_none() && past_held(diameter)).then(|| shape_of(brush)).flatten();
+        let grain = (style.full_grain.is_none() && style.grain.is_some() && past_held(grain_tile(brush, diameter)))
+            .then(|| grain_of(brush))
+            .flatten();
+        let shape = shape.and_then(|big| Some((big.id, ready(&big)?)));
+        let grain = grain.and_then(|big| Some((big.id, ready(&big)?)));
+        let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) else { return };
+        if let Some((id, picture)) = shape {
+            canvas.use_full_shape_levels(gpu, style, id, picture.side, &picture.levels);
+        }
+        if let Some((id, picture)) = grain {
+            canvas.use_full_grain_levels(gpu, style, id, picture.side, &picture.levels);
+        }
+    }
+
+    /// The current tool's brush chosen: its big pictures (and its second's) that it reaches at its
+    /// most size read in, off this thread (made before any other, if they aren't yet), and a brush
+    /// file's own images at their own size read from their files, so that its first stroke has
+    /// them (see `big_pictures.rs`).
+    pub(crate) fn load_brush_pictures(&mut self) {
+        let brush = self.brush(self.tool);
+        crate::big_pictures::load(crate::big_pictures::reached_by(brush), true);
+        let fulls: Vec<procraft_engine::brush::FullGrain> = std::iter::once(brush)
+            .chain(brush.secondary.as_deref())
+            .flat_map(|b| [b.grain_file_now().and_then(|f| f.full.as_ref()), b.shape_file_now().map(|f| &f.full)])
+            .flatten()
+            .cloned()
+            .collect();
+        for full in &fulls {
+            drop(self.grain_store.pixels(full));
+        }
+    }
+
+    /// `style` reads `brush`'s shape from its file's image at its own size, if it has one.
+    /// `style` reads a brush file's grain at its own size, fixed to the canvas or moving with each
+    /// stamp, if `brush` has one.
+    fn use_full_grain(&mut self, style: &mut StrokeStyle, brush: &Brush) {
+        if let Some(full) = brush.grain_file_now().and_then(|f| f.full.as_ref())
+            && let Some(pixels) = self.grain_store.pixels(full)
+            && let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref())
+        {
+            canvas.use_full_grain(gpu, style, full.id, full.side, &pixels);
+        }
+    }
+
+    fn use_full_shape(&mut self, style: &mut StrokeStyle, brush: &Brush) {
+        if let Some(full) = brush.shape_file_now().map(|f| &f.full)
+            && let Some(pixels) = self.grain_store.pixels(full)
+            && let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref())
+        {
+            canvas.use_full_shape(gpu, style, full.id, full.side, &pixels);
+        }
+    }
+
+    /// A dual brush's second for a stroke of `tool` on `layer` with `first` (as
+    /// [`State::stroke_brush`] gave it, with `first_style`): its brush, how it is drawn and
+    /// combines, and its diameter at the size slider (before the brush scale). None for a brush
+    /// without one, or a smudge or wet paint (drawn in place).
+    pub(crate) fn second_brush(
+        &mut self,
+        tool: ToolKind,
+        layer: procraft_engine::document::LayerId,
+        first: &Brush,
+        first_style: &StrokeStyle,
+    ) -> Option<(Brush, SecondStroke, f32)> {
+        let paint = StrokePaint {
+            colour: self.color,
+            secondary: self.secondary,
+            alpha_lock: self.doc.layer(layer).is_some_and(|l| l.alpha_lock),
+        };
+        self.second_brush_from(tool, first, first_style, self.sliders(tool), paint)
+    }
+
+    /// [`State::second_brush`] at `sliders`, painting as `paint` says.
+    pub(crate) fn second_brush_from(
+        &mut self,
+        tool: ToolKind,
+        first: &Brush,
+        first_style: &StrokeStyle,
+        sliders: Sliders,
+        paint: StrokePaint,
+    ) -> Option<(Brush, SecondStroke, f32)> {
+        let mut second = first.secondary.as_deref()?.clone().as_second();
+        if !first_style.takes_second() || !matches!(tool.stroke_tool(), StrokeTool::Paint | StrokeTool::Erase) {
+            return None;
+        }
+        let opacity = if second.blends() {
+            second.flow *= sliders.opacity.clamp(0.0, 1.0).powf(procraft_engine::brush::FLOW_POWER);
+            1.0
+        } else {
+            second.opacity(sliders.opacity)
+        };
+        let diameter = second.diameter(sliders.size);
+        let mut style =
+            StrokeStyle::for_brush(&second, tool.stroke_tool(), paint.colour, opacity, paint.alpha_lock).as_second();
+        if style.in_place() {
+            return None;
+        }
+        style.secondary = paint.secondary;
+        style.preview = first_style.preview;
+        if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
+            canvas.use_sources(gpu, &mut style, &second);
+        }
+        self.use_full_grain(&mut style, &second);
+        self.use_full_shape(&mut style, &second);
+        self.use_big_pictures(&mut style, &second, diameter);
+        let mode = first.setting("dual_blend").round().max(0.0) as u32;
+        let classic = first.setting("classic_combine") >= 0.5;
+        Some((second, SecondStroke { style, mode, threshold: style.alpha_threshold, classic }, diameter))
+    }
+
+    /// More input for the pad's last kept stroke, if it keeps them.
+    fn keep_pad_input(&mut self, samples: &[PenSample]) {
+        if let Some((_, input)) = self.pad_strokes.as_mut().and_then(|k| k.last_mut()) {
+            input.extend_from_slice(samples);
+        }
+    }
+
+    /// The tool's brush in the library, to change it (none if the tool has fallen back).
+    fn brush_mut(&mut self, tool: ToolKind) -> Option<&mut Brush> {
+        let (set, index) = self.brush_ref(tool);
+        self.library.get_mut(set).and_then(|s| s.brushes.get_mut(index))
+    }
+
+    fn sliders(&self, tool: ToolKind) -> Sliders {
+        let (set, index) = self.brush_ref(tool);
+        self.sliders.get(&(tool, set, index)).copied().unwrap_or_else(|| self.starting_sliders(tool))
+    }
+
+    /// Where a brush's sliders start: at the size its preview shows it, full opacity.
+    fn starting_sliders(&self, tool: ToolKind) -> Sliders {
+        starting_sliders_of(self.brush(tool), tool)
+    }
+
+    /// Brush `index` of `set` (`brush`) holding where its sliders stand for each tool it has been
+    /// used with, to be written out.
+    pub(crate) fn with_sliders(&self, brush: &Brush, set: usize, index: usize) -> Brush {
+        let mut brush = brush.clone();
+        for tool in [ToolKind::Paint, ToolKind::Smudge, ToolKind::Erase] {
+            if let (Some(s), Some(kept)) =
+                (self.sliders.get(&(tool, set, index)), brush.sliders.get_mut(brushes::notch_tool(tool)))
+            {
+                *kept = Some([s.size, s.opacity]);
+            }
+        }
+        brush
+    }
+
+    /// The sliders the side bar shows: the clone brush's while cloning, the paint brush's while
+    /// an adjustment is painted on, else the tool's.
+    fn shown_sliders(&self) -> Sliders {
+        if self.cloning {
+            self.clone_sliders
+        } else {
+            self.sliders(if self.pencil { ToolKind::Paint } else { self.tool })
+        }
+    }
+
+    fn sliders_mut(&mut self) -> &mut Sliders {
+        if self.cloning {
+            return &mut self.clone_sliders;
+        }
+        let tool = if self.pencil { ToolKind::Paint } else { self.tool };
+        let (set, index) = self.brush_ref(tool);
+        let start = self.starting_sliders(tool);
+        self.sliders.entry((tool, set, index)).or_insert(start)
+    }
+
+    /// Layers `ids`' files couldn't be read: they show empty, saves leave their files, and the
+    /// app is told.
+    pub(crate) fn layers_unread(&mut self, ids: Vec<procraft_engine::document::LayerId>) {
+        for id in ids {
+            if self.unreadable.insert(id) {
+                self.unreadable_untold.push(id);
+            }
+        }
+    }
+
+    /// Creates the canvas once there is a GPU: the opened layers decoded a few at a time, each put
+    /// on it (or kept compressed, past what fits) as it is decoded (see [`canvas_of_opened`]).
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn ensure_canvas(&mut self) {
+        // one that couldn't be made isn't made again: what was opened stays, and a save writes it
+        if self.canvas.is_some() || self.closed || self.canvas_failed {
+            return;
+        }
+        let Some(gpu) = self.gpu.clone() else { return };
+        let pending = std::mem::take(&mut self.pending_pixels);
+        let ids: Vec<_> = pending.iter().map(|(id, _)| *id).collect();
+        let made = canvas_of_opened(&gpu, &self.doc, &ids, |i| pending.get(i).map(|(_, p)| p.clone()), |_, _| {});
+        match made {
+            Ok((c, hashes, unread)) => {
+                self.layers_unread(unread);
+                self.canvas = Some(c);
+                self.put_opened_stores(&hashes);
+                // what its filter layers run, as the plugins on offer them
+                self.give_layer_filters();
+            }
+            Err(e) => {
+                log::error!("canvas: {e}");
+                self.error = Some(e.to_string());
+                self.canvas_failed = true;
+                self.open_mark = None;
+                // what was opened kept
+                self.pending_pixels = pending;
+            }
+        }
+    }
+
+    /// The layers' stores as they were opened put on the canvas just made, each that was saved
+    /// with the pixels its layer has (`hashes`, by layer) and holds up; the rest dry (see
+    /// `layer_store.rs`).
+    pub(crate) fn put_opened_stores(
+        &mut self,
+        hashes: &std::collections::HashMap<procraft_engine::document::LayerId, u64>,
+    ) {
+        let stores = std::mem::take(&mut self.pending_stores);
+        let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) else { return };
+        let size = canvas.size();
+        for (id, bytes) in stores {
+            let opened = layer_store::decode(&bytes, size).filter(|o| hashes.get(&id) == Some(&o.layer_hash));
+            match opened {
+                Some(o) if canvas.put_store(gpu, id, o.kind, &o.planes) => {}
+                _ => log::info!("layer {id:?}'s store left out: it doesn't hold up, or the layer changed since"),
+            }
+        }
+    }
+
+    /// The canvas's zoom (screen pixels a canvas pixel) if a stroke's input comes in whole screen
+    /// pixels, as `samples`, those it begins with, say: every one of them on whole pixels (a mouse,
+    /// a tablet's pen read no finer than the pointer it moves, some touch screens). Its points are
+    /// then evened out over the steps of a pixel a slow line goes in (see
+    /// [`StrokeBuilder::read_in_whole_pixels`]), until a position finer than a pixel shows it
+    /// isn't so (one read finer lands on whole pixels now and then: see [`State::read_finer`]).
+    pub(crate) fn whole_pixels(&self, samples: &[PenSample]) -> Option<f32> {
+        let mut finite = samples.iter().filter(|s| s.x.is_finite() && s.y.is_finite()).peekable();
+        let whole = finite.peek().is_some() && finite.all(on_whole_pixels);
+        self.view.map(|v| v.zoom()).filter(|_| whole)
+    }
+
+    /// The open stroke's input went on with `samples`: one finer than a pixel and the stroke, if it
+    /// was taken as read in whole pixels, is read finer from here; as it is laid again (QuickShape's
+    /// stroke as drawn, its recording on a plugin's layer), from its start, which is the same where
+    /// that showed at its second sample.
+    pub(crate) fn read_finer(&mut self, samples: &[PenSample]) {
+        if samples.iter().all(|s| !s.x.is_finite() || !s.y.is_finite() || on_whole_pixels(s)) {
+            return;
+        }
+        for builder in [self.stroke.as_mut(), self.second.as_mut()].into_iter().flatten() {
+            builder.read_finer();
+        }
+        if let Some(began) = self.began.as_mut() {
+            began.line.read_finer();
+            if let Some(fresh) = began.fresh.as_mut() {
+                fresh.read_finer();
+            }
+        }
+        if let Some(recording) = self.recording.as_mut() {
+            recording.read_finer();
+        }
+    }
+
+    /// Samples in canvas pixels.
+    fn to_canvas(&self, samples: &[PenSample]) -> Vec<Sample> {
+        let Some(inv) = self.view.and_then(|v| v.to_screen().inverse()) else { return Vec::new() };
+        samples
+            .iter()
+            .map(|s| {
+                let (x, y) = self.hooks.as_ref().map_or((s.x, s.y), |hooks| hooks.position(s.x, s.y));
+                Sample {
+                    pos: inv.apply(Vec2::new(x, y)),
+                    pressure: s.pressure,
+                    tilt: s.tilt,
+                    azimuth: s.orientation,
+                    roll: s.roll,
+                    time_ms: s.time_ms,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Draws `samples` into the canvas's open stroke: their stamps as they come or, for a stroke shown
+/// with its tip, those the end taper no longer reaches for good and the rest as the tip. Whether
+/// anything was drawn. With `ahead_later`, what runs ahead of the stroke (its tip, or the path on
+/// to the input) is left to [`State::draw_ahead`] (and drawn, as far as this says).
+fn draw_samples(
+    canvas: &mut Canvas,
+    builder: &mut StrokeBuilder,
+    second: Option<&mut StrokeBuilder>,
+    samples: &[Sample],
+    guide: &procraft_engine::guide::Guide,
+    ahead_later: bool,
+) -> bool {
+    // a dual brush's second, as its stamps come (no tip of its own); laid again once its first
+    // stamps turn to the way it goes, or (holding its start) once that is known, as the stroke's
+    // own are: else its end found them changed and laid all of it again, a second or more after
+    // a long stroke's lift on a tablet
+    if let Some(second) = second {
+        let added = second.add(samples);
+        if second.take_turned() {
+            canvas.replace_second_stamps(&guide::mirrored(guide, &second.placed_stamps()));
+        } else {
+            canvas.add_second_stamps(&guide::mirrored(guide, &added));
+        }
+    }
+    // a smudge shows no tip, and lays its stamps for good as they come, the paint under them
+    // moved: those its end taper may still reach wait until it no longer does, laid tapered if
+    // the stroke ends first
+    if smudge_holds_end(canvas, builder) {
+        let laid = builder.add_short_of_end(samples);
+        canvas.add_stamps(&guide::mirrored(guide, &laid));
+        return !laid.is_empty();
+    }
+    if canvas.shows_tip() && builder.shows_tip() {
+        let kept = builder.add_kept(samples);
+        canvas.add_stamps(&guide::mirrored(guide, &kept));
+        if ahead_later {
+            return true;
+        }
+        let tip = builder.tip_now();
+        canvas.set_tip(&guide::mirrored(guide, &tip));
+        return !kept.is_empty() || !tip.is_empty();
+    }
+    let added = builder.add(samples);
+    let stamps = guide::mirrored(guide, &added);
+    if builder.take_turned() {
+        // its first stamps turned to the way it goes: the few laid so far laid again as they are
+        canvas.replace_stamps(&guide::mirrored(guide, &builder.placed_stamps()));
+    } else {
+        canvas.add_stamps(&stamps);
+    }
+    // the stretch to the newest point waits for the point after it to curve by: shown meanwhile
+    // (as predicted input is, until the next)
+    if ahead_later {
+        return true;
+    }
+    show_ahead(canvas, builder, &[], guide);
+    // (holding its start, what it holds back shows in the tip)
+    !stamps.is_empty() || builder.holds_start()
+}
+
+/// Whether the open stroke is a smudge whose end taper reaches back over what it lays as it goes
+/// (see [`StrokeBuilder::add_short_of_end`]).
+fn smudge_holds_end(canvas: &Canvas, builder: &StrokeBuilder) -> bool {
+    canvas.stroke_tool() == Some(StrokeTool::Smudge) && !canvas.is_pencil() && builder.end_reaches_back()
+}
+
+/// Draws `samples`, the last of the open stroke's, as the pen lifts: their stamps, unless the stroke
+/// shows its tip (it lays them with the rest of it as it ends); and a dual brush's second takes them.
+fn lift_samples(
+    canvas: &mut Canvas,
+    builder: &mut StrokeBuilder,
+    second: Option<&mut StrokeBuilder>,
+    samples: &[Sample],
+    guide: &procraft_engine::guide::Guide,
+) {
+    let stamps = builder.add(samples);
+    if builder.holds_start() && builder.take_turned() {
+        canvas.replace_stamps(&guide::mirrored(guide, &builder.placed_stamps()));
+    } else if !(canvas.shows_tip() && builder.shows_tip()) && builder.laid_short_of_end().is_none() {
+        canvas.add_stamps(&guide::mirrored(guide, &stamps));
+    }
+    if let Some(second) = second {
+        second.add(samples);
+    }
+}
+
+/// Shows what is ahead of the open stroke (`samples` being predicted input) until the next input:
+/// as its tip where the canvas takes one, on to the input itself, so it looks as the stroke will
+/// (its grain, build-up and colour, under the layers above it and in its layer's blend); else
+/// drawn over the canvas, and only as far as the path has got.
+fn show_ahead(
+    canvas: &mut Canvas,
+    builder: &mut StrokeBuilder,
+    samples: &[Sample],
+    guide: &procraft_engine::guide::Guide,
+) {
+    if canvas.shows_tip() {
+        // (with the stamps it holds back until they no longer change, see `hold_start`)
+        let mut tip = builder.held_back();
+        tip.extend(builder.preview_to_input(samples));
+        canvas.set_tip(&guide::mirrored(guide, &tip));
+    } else {
+        canvas.set_prediction(&guide::mirrored(guide, &builder.preview(samples)));
+    }
+}
+
+impl State {
+    /// Draws what runs ahead of the open stroke, as its last samples left it or on to where the
+    /// newest prediction since says the input goes (see [`State::ahead`]): once a frame, however
+    /// many pen events came, not on the thread the input comes on.
+    pub(crate) fn draw_ahead(&mut self) {
+        if !std::mem::take(&mut self.ahead) {
+            return;
+        }
+        let predicted = std::mem::take(&mut self.ahead_of);
+        let (Some(builder), Some(canvas)) = (self.stroke.as_mut(), self.canvas.as_mut()) else { return };
+        let guide = self.doc.stroke_guide();
+        if canvas.shows_tip() && builder.shows_tip() {
+            // a stroke shown with its tip ends it where the input is predicted to go
+            let tip = if predicted.is_empty() { builder.tip_now() } else { builder.preview_tip(&predicted) };
+            canvas.set_tip(&guide::mirrored(&guide, &tip));
+        } else {
+            show_ahead(canvas, builder, &predicted, &guide);
+        }
+    }
+}
+
+/// Ends the canvas's open stroke with `builder`'s final stamps: a painted or erased stroke is
+/// redrawn once in its final form (end taper); a smudge, which has already changed the layer, and
+/// an adjustment painted on, which adds to its mask, only get the stamps not drawn yet.
+fn close_stroke(
+    canvas: &mut Canvas,
+    builder: StrokeBuilder,
+    second: Option<StrokeBuilder>,
+    guide: &procraft_engine::guide::Guide,
+) {
+    // what undo calls it
+    canvas.name_next_step(match canvas.stroke_tool() {
+        Some(StrokeTool::Erase) => "Erase stroke",
+        Some(StrokeTool::Smudge) => "Smudge stroke",
+        _ if canvas.is_pencil() => "Filter stroke",
+        _ => "Paint stroke",
+    });
+    lay_stroke(canvas, builder, second, guide);
+}
+
+/// [`close_stroke`] unnamed: the step it makes is part of one named already.
+fn lay_stroke(
+    canvas: &mut Canvas,
+    mut builder: StrokeBuilder,
+    second: Option<StrokeBuilder>,
+    guide: &procraft_engine::guide::Guide,
+) {
+    // where nothing laid changes, only the rest of the stroke is made and laid (a long stroke's
+    // end took a while to work out whole, and longer to lay); not with a symmetry guide's copies,
+    // which come after each lot of stamps rather than in the stroke's order
+    let in_order = guide.copies(Vec2::ZERO).is_empty();
+    // (where its end changes what was laid, it is laid again from the first changed, from a mark
+    // before it, made only from there)
+    if let Some(mut second) = second {
+        let laid = canvas.laid_second_count().filter(|_| in_order);
+        match laid.and_then(|n| Some((n, second.finish_changed(n)?))) {
+            Some((n, (from, rest))) if from == n => canvas.end_second_with(&rest),
+            Some((_, (from, rest))) if canvas.replace_second_stamps_after(from, &rest) => {}
+            _ => canvas.replace_second_stamps(&guide::mirrored(guide, &second.finish())),
+        }
+    }
+    // a smudge, or an adjustment painted on, has laid its stamps for good as they came (a smudge
+    // whose end taper reaches back, those it no longer reaches: the rest are laid now, tapered,
+    // their spacing walked again as the taper thins them)
+    if canvas.stroke_tool() == Some(StrokeTool::Smudge) || canvas.is_pencil() {
+        let drawn = match builder.laid_short_of_end() {
+            Some(laid) => laid,
+            None => {
+                builder.hold_laid();
+                builder.stamp_count()
+            }
+        };
+        canvas.add_stamps(&guide::mirrored(guide, &builder.finish_from(drawn)));
+    } else {
+        // (a stroke shown with its tip keeps what it drew for good, as it stood before it ended,
+        // for when that can't be told without it: the canvas no longer keeps what it laid, the
+        // stroke being very long; a brush engine's stamps stay as they came)
+        let before = (canvas.shows_tip() && !builder.is_outside() && !canvas.keeps_laid()).then(|| builder.clone());
+        let laid = canvas.laid_count().filter(|_| in_order);
+        match laid.and_then(|n| Some((n, builder.finish_changed(n)?))) {
+            Some((n, (from, rest))) if from == n => canvas.end_with(&rest),
+            Some((_, (from, rest))) if canvas.replace_stamps_after(from, &rest) => {}
+            _ => {
+                let for_good = before.and_then(|b| b.drawn_for_good());
+                let all = builder.finish();
+                match for_good.as_deref().and_then(|stamps| all.strip_prefix(stamps)) {
+                    // nothing drawn for good changes: only the rest is laid
+                    Some(rest) => canvas.add_stamps(&guide::mirrored(guide, rest)),
+                    None => canvas.replace_stamps(&guide::mirrored(guide, &all)),
+                }
+            }
+        }
+    }
+    canvas.end_stroke();
+}
+
+pub(crate) struct Shared {
+    /// Fair when it matters: the render thread hands it on to whoever waits.
+    state: parking_lot::Mutex<State>,
+    pub(crate) wake: parking_lot::Condvar,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    /// Project canvas's render thread.
+    projection: Mutex<Option<JoinHandle<()>>>,
+    /// Held while the artwork is saved: one save at a time, so two never write the same files.
+    pub(crate) saving: Mutex<project::Saved>,
+    /// The artwork's edits as the last save that worked found them, [`project::NOT_SAVED`]
+    /// before one (read without waiting on a save).
+    pub(crate) edits_saved: std::sync::atomic::AtomicU64,
+    /// How far the export under way has come (0..1, an f32's bits), read without waiting on it.
+    pub(crate) export_progress: std::sync::atomic::AtomicU32,
+    /// Why the autosave failed, not yet asked for, and whether it is failing (told once until a
+    /// save works again); a lock of its own, never held through a save.
+    pub(crate) save_failure: Mutex<(Option<String>, bool)>,
+    /// A save of the artwork, or its time-lapse, found the storage full since its saves last worked:
+    /// the next that works says there is room again (see `storage.rs`).
+    pub(crate) found_full: std::sync::atomic::AtomicBool,
+    /// The canvas's touches (they call into the session, so they keep their own lock).
+    pub(crate) touches: touch::TouchState,
+    /// The brush studio's pad being drawn again off the caller's thread (see
+    /// [`CanvasSession::sync_pad`]).
+    pub(crate) pad_sync: Mutex<studio::PadSync>,
+    /// How many times the brush studio has asked for its brush's sample stroke: the newest ask
+    /// is the one drawn (see [`CanvasSession::studio_preview`]).
+    pub(crate) studio_previews: std::sync::atomic::AtomicU64,
+    /// The brushes' sample strokes ended or kept so far, when the last ended (milliseconds into
+    /// the run), how many are waiting for their turn or being drawn, and whether a thread waits to
+    /// let go of the canvas they are drawn on once none has been asked for a while (see
+    /// `brushes.rs`).
+    pub(crate) previews_drawn: std::sync::atomic::AtomicU64,
+    pub(crate) preview_drawn_at: std::sync::atomic::AtomicU64,
+    pub(crate) previews_pending: std::sync::atomic::AtomicU64,
+    pub(crate) previews_watched: std::sync::atomic::AtomicBool,
+    /// Where `state` was last taken, for the log when a wait on it is long.
+    holder: held::Holder,
+    /// What the session's own threads have done (see [`CanvasSession::activity`]).
+    pub(crate) counts: activity::Counts,
+    /// Changes told to the autosave, which waits for one (shared with its thread, which mustn't
+    /// keep the rest alive).
+    pub(crate) nudge: Arc<activity::Nudge>,
+    /// Pen input that came while something held the canvas (a frame laying a stroke's paint), and
+    /// whether there is any: taken by the next frame or the next input, never waited for (see
+    /// [`CanvasSession::stroke_add`]).
+    queued: parking_lot::Mutex<QueuedInput>,
+    input_queued: std::sync::atomic::AtomicBool,
+    /// How the brush cursor's outline turns, read without waiting on the canvas.
+    pub(crate) cursor: cursor_turn::CursorTurns,
+    /// Where the artwork is on the screen as last seen, for a dragged colour's rest.
+    pub(crate) lands_on: pour::LandsOn,
+    /// Counts this session among those alive until all of it goes (see [`live_sessions`]).
+    _alive: activity::Alive,
+    /// The folders the plugins name, told of each save (interface 22); none until the plugins are
+    /// taken up ([`CanvasSession::use_plugins`]).
+    pub(crate) folders: Mutex<Option<Arc<folders::Folders>>>,
+}
+
+/// Pen input waiting for the canvas (see [`Shared::queued`]): the stroke's samples in order (those
+/// of several events together, taken as one), and the newest prediction (older ones dropped).
+#[derive(Default)]
+struct QueuedInput {
+    samples: Vec<PenSample>,
+    predicted: Option<Vec<PenSample>>,
+}
+
+impl Shared {
+    #[track_caller]
+    pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, State> {
+        let at = std::panic::Location::caller();
+        let guard = self.state.try_lock().unwrap_or_else(|| self.wait_for(at));
+        self.holder.took(at);
+        guard
+    }
+
+    /// The lock, if it is free now.
+    #[track_caller]
+    fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, State>> {
+        let at = std::panic::Location::caller();
+        let guard = self.state.try_lock()?;
+        self.holder.took(at);
+        Some(guard)
+    }
+
+    /// Pen input for later (the canvas held): samples after those waiting, or (`predicted`) where the
+    /// input is predicted to go, in place of any prediction waiting. A frame is asked for, to take it.
+    fn queue_input(&self, samples: Vec<PenSample>, predicted: bool) {
+        let mut queued = self.queued.lock();
+        if predicted {
+            queued.predicted = Some(samples);
+        } else {
+            queued.samples.extend(samples);
+            // (a prediction made before these samples no longer runs ahead of them)
+            queued.predicted = None;
+        }
+        self.input_queued.store(true, std::sync::atomic::Ordering::Release);
+        drop(queued);
+        self.wake.notify_all();
+    }
+
+    /// Whether pen input is waiting for the canvas.
+    pub(crate) fn input_waiting(&self) -> bool {
+        self.input_queued.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Takes the pen input waiting for the canvas (held as `st`): its samples, then its prediction.
+    pub(crate) fn take_queued_input(&self, st: &mut State) {
+        if !self.input_waiting() {
+            return;
+        }
+        let QueuedInput { samples, predicted } = {
+            let mut queued = self.queued.lock();
+            self.input_queued.store(false, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *queued)
+        };
+        if !samples.is_empty() {
+            self.add_samples(st, samples);
+        }
+        if let Some(predicted) = predicted {
+            self.predict_samples(st, predicted);
+        }
+    }
+
+    /// Drops the pen input waiting for the canvas (the stroke it was for has gone).
+    fn drop_queued_input(&self) {
+        if self.input_waiting() {
+            *self.queued.lock() = QueuedInput::default();
+            self.input_queued.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The lock, for a call at `at` that found it held: a wait past [`held::LONG_WAIT`] goes in
+    /// the log with what held it (the app's own thread waiting that long freezes the interface).
+    #[cold]
+    fn wait_for(&self, at: &'static std::panic::Location<'static>) -> parking_lot::MutexGuard<'_, State> {
+        if let Some(guard) = self.state.try_lock_for(held::LONG_WAIT) {
+            return guard;
+        }
+        let waiter = held::thread_name();
+        log::warn!(
+            "{waiter} has waited {} ms for the canvas at {}: {}",
+            held::LONG_WAIT.as_millis(),
+            held::place(at),
+            self.holder.said()
+        );
+        let started = std::time::Instant::now();
+        let guard = self.state.lock();
+        log::warn!(
+            "{waiter} had the canvas at {} {} ms later",
+            held::place(at),
+            (started.elapsed() + held::LONG_WAIT).as_millis()
+        );
+        guard
+    }
+
+    /// The render thread has the lock back after waiting for a frame to be asked for (`wake`
+    /// gives it back without [`Shared::lock`]): it holds it from here.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+    #[track_caller]
+    pub(crate) fn took_back(&self) {
+        self.holder.took(std::panic::Location::caller());
+    }
+
+    /// Lets the canvas finish remaking its caches a render at a time, the lock let go between,
+    /// so a save or export after reads the picture as it is without holding everything up.
+    fn finish_caches(&self) {
+        // each render remakes at least one item, so this ends well before the bound
+        for _ in 0..100_000 {
+            {
+                let mut guard = self.lock();
+                let st = &mut *guard;
+                let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return };
+                canvas.render(gpu, &mut st.doc, None);
+                if !canvas.busy() {
+                    return;
+                }
+                // whoever waits on the lock (a touch, the render thread) has it next
+                parking_lot::MutexGuard::unlock_fair(guard);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Waits, the state let go meanwhile, while the frames being drawn lay work a share at a time
+    /// (see [`procraft_gpu::Canvas::lays_over_frames`]), for at most [`FRAMES_LAY_MOST`]: a read
+    /// made beside them from a thread of its own (the Reference window's picture after each
+    /// stroke) started then lays all of that at once, and the app's thread and the frames wait
+    /// behind it (a third of a second after a heavy brush's stroke on a large canvas). With no
+    /// frame drawn in the last [`FRAMES_GONE`] it doesn't wait: no frame would lay it. Never from
+    /// the thread that draws. Whether the frames have nothing more to lay (false: still laying it
+    /// when the wait ran out).
+    pub(crate) fn await_frames_laid(&self) -> bool {
+        let until = std::time::Instant::now() + FRAMES_LAY_MOST;
+        loop {
+            let waiting = self.lock().frames_laying();
+            if !waiting {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+
+    /// Whether nothing is under way that a save would cut short ([`State::idle`]) and the frames,
+    /// while they are drawn, have nothing to lay a share at a time (which a render that shows
+    /// nothing, as a save's does, would lay at once, the frames and touches waiting on it). A
+    /// short hold.
+    pub(crate) fn quiet(&self) -> bool {
+        let st = self.lock();
+        st.idle() && !(st.frames_drawn() && st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames))
+    }
+
+    /// The lock, taken once the canvas has finished remaking its caches (made a render at a
+    /// time, the lock let go between): what is read under it is the picture as it is, and
+    /// nothing waits on a whole remake.
+    #[track_caller]
+    pub(crate) fn lock_finished(&self) -> parking_lot::MutexGuard<'_, State> {
+        for _ in 0..1000 {
+            self.finish_caches();
+            let guard = self.lock();
+            if guard.canvas.as_ref().is_none_or(|c| !c.busy()) {
+                return guard;
+            }
+        }
+        self.lock()
+    }
+
+    fn frame(&self, st: &mut State) {
+        if st.holding_frames {
+            st.frame_held = true;
+            return;
+        }
+        st.needs_frame = true;
+        self.wake.notify_all();
+        self.nudge.nudge();
+    }
+
+    /// Creates the canvas once there is a GPU, as [`State::ensure_canvas`] does, but with the
+    /// opened layers sent to the GPU between holds of the state: an artwork of many layers takes
+    /// seconds, and the app's own thread would wait that long on any call. Each layer is copied
+    /// out (and decoded) as it goes, so what was opened stays in the state (a save meanwhile still
+    /// has it); if the document or what was opened changed meanwhile, the canvas is made again
+    /// under the hold.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn make_canvas(&self) {
+        let (gpu, doc, ids) = {
+            let st = self.lock();
+            let Some(gpu) = st.gpu.as_ref().filter(|_| st.canvas.is_none() && !st.closed) else { return };
+            (gpu.clone(), st.doc.clone(), st.pending_pixels.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+        };
+        // none if the artwork changed meanwhile: what is made is let go
+        let opened = |i: usize| {
+            let id = ids.get(i)?;
+            self.lock().pending_pixels.get(i).filter(|(at, _)| at == id).map(|(_, p)| p.clone())
+        };
+        let read = |id, hash| {
+            if let Ok(mut saved) = self.saving.lock() {
+                saved.read(id, hash);
+            }
+        };
+        let made = canvas_of_opened(&gpu, &doc, &ids, opened, read);
+        let mut st = self.lock();
+        if st.canvas.is_some() {
+            return;
+        }
+        let same = st.doc == doc && st.pending_pixels.iter().map(|(id, _)| *id).eq(ids.iter().copied());
+        match made {
+            Ok((c, hashes, unread)) if same => {
+                st.layers_unread(unread);
+                st.pending_pixels.clear();
+                st.canvas = Some(c);
+                st.put_opened_stores(&hashes);
+            }
+            Ok((_, _, unread)) => {
+                st.layers_unread(unread);
+                st.ensure_canvas();
+            }
+            Err(e) => {
+                log::error!("canvas: {e}");
+                st.error = Some(e.to_string());
+                st.canvas_failed = true;
+                st.open_mark = None;
+            }
+        }
+    }
+}
+
+/// What [`canvas_of_opened`] makes: the canvas, each layer's hash as read, and the layers that
+/// couldn't be read (they show empty).
+type MadeCanvas =
+    (Box<Canvas>, HashMap<procraft_engine::document::LayerId, u64>, Vec<procraft_engine::document::LayerId>);
+
+/// A canvas for `doc` made with the opened layers `ids` put on it, `opened(i)` giving layer `i`'s
+/// pixels as they were opened (none: the artwork changed meanwhile, and nothing is put). The
+/// layers are decoded on a few threads, a few at a time ([`layers_at_once`]), and each goes up or
+/// (past what the textures' budget holds) is kept compressed as soon as it is decoded, so an
+/// artwork of many layers is never all in memory at once; `read(id, hash)` hears each layer read.
+/// Every layer is up as it was read, or there is no canvas: one the GPU had no memory for would
+/// show empty, and be saved so once painted on.
+fn canvas_of_opened(
+    gpu: &Gpu,
+    doc: &Document,
+    ids: &[procraft_engine::document::LayerId],
+    opened: impl Fn(usize) -> Option<project::Opened> + Sync,
+    mut read: impl FnMut(procraft_engine::document::LayerId, u64),
+) -> Result<MadeCanvas, procraft_gpu::GpuError> {
+    /// A layer read, for the GPU or (past what fits) to keep compressed.
+    enum Read {
+        /// Where it is painted (only that is sent), with its compressed copy when layers may
+        /// soon be paged.
+        Upload(Vec<u8>, Option<procraft_engine::geom::IRect>, Option<procraft_gpu::ReadyToPark>),
+        Park(procraft_gpu::ReadyToPark),
+    }
+    let started = std::time::Instant::now();
+    let made = gpu.checked(|| {
+        let (w, h) = (doc.width(), doc.height());
+        let budget = crate::layers::canvas_budget(w, h);
+        // each file decoded and its compressed copy made on the readers' threads: those below the
+        // top layers that fit are parked, those that fit keep it, so letting them go later needs
+        // no reading back
+        let first_resident = ids.len().saturating_sub(procraft_gpu::most_resident(budget, w, h));
+        // the copies of layers that go up take an eighth of the textures' budget at most, and
+        // only those that pack to a quarter or less are kept
+        let copy_room = budget / 8;
+        let mut copies = 0u64;
+        // and only when the layers take half the textures' budget or more: far under it,
+        // none is likely to be let go (one that is is read back then)
+        let layers_bytes = ids.len() as u64 * u64::from(w) * u64::from(h) * 4;
+        let copying = budget > 0 && layers_bytes.saturating_mul(2) >= budget;
+        let decode = |i: usize| {
+            opened(i).map(|layer| {
+                layer.pixels(w, h).map(|px| {
+                    let hash = project::pixels_hash(&px);
+                    if i >= first_resident {
+                        // (kept only if it packs to a quarter or less: let go of here if not)
+                        let copy = copying
+                            .then(|| procraft_gpu::ReadyToPark::of(&px, w, h))
+                            .filter(|copy| copy.bytes() * 4 <= px.len());
+                        let painted = crate::layer_ops::painted_rect(&px, w);
+                        (Read::Upload(px, painted, copy), hash)
+                    } else {
+                        (Read::Park(procraft_gpu::ReadyToPark::of(&px, w, h)), hash)
+                    }
+                })
+            })
+        };
+        // the canvas made as the first layer comes (its textures take a while, and the next
+        // layers are read meanwhile)
+        let mut canvas: Option<Box<Canvas>> = None;
+        let mut failed = None;
+        let mut hashes = HashMap::new();
+        let mut unread = Vec::new();
+        project::read_in_order(ids.len(), layers_at_once(budget, w, h), decode, |i, layer| {
+            let Some(id) = ids.get(i) else { return true };
+            if canvas.is_none() {
+                match Canvas::unfilled(gpu, doc) {
+                    Ok(c) => {
+                        let mut c = Box::new(c);
+                        c.set_resident_budget(budget);
+                        canvas = Some(c);
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        return false;
+                    }
+                }
+            }
+            let Some(c) = canvas.as_mut() else { return false };
+            let put = match layer {
+                None => Ok(()),
+                Some(Ok((layer, hash))) => {
+                    read(*id, hash);
+                    hashes.insert(*id, hash);
+                    match layer {
+                        Read::Upload(px, painted, Some(copy)) if copies + copy.bytes() as u64 <= copy_room => {
+                            copies += copy.bytes() as u64;
+                            c.upload_layer_kept(gpu, *id, &px, copy, painted)
+                        }
+                        Read::Upload(px, painted, _) => c.upload_layer_painted(gpu, *id, &px, painted),
+                        Read::Park(ready) => {
+                            c.park_ready(*id, ready);
+                            Ok(())
+                        }
+                    }
+                }
+                Some(Err(e)) => {
+                    log::error!("layer {id:?}: {e}");
+                    unread.push(*id);
+                    Ok(())
+                }
+            };
+            if let Err(e) = put {
+                failed = Some(e);
+                return false;
+            }
+            true
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let mut c = match canvas {
+            Some(c) => c,
+            None => {
+                let mut c = Box::new(Canvas::unfilled(gpu, doc)?);
+                c.set_resident_budget(budget);
+                c
+            }
+        };
+        c.fill_rest(gpu, doc);
+        // as read: not changed
+        c.take_changed();
+        // the buffers the layers went up through let go (two layers' worth, kept to be quicker)
+        if budget > 0 {
+            c.let_go_of_spares();
+        }
+        log::info!(
+            "canvas made in {} ms: {} layers, {} kept compressed, {} KB of copies of the rest",
+            started.elapsed().as_millis(),
+            ids.len(),
+            c.parked_layers(),
+            copies / 1024
+        );
+        Ok((c, hashes, unread))
+    });
+    made.and_then(|made| made)
+}
+
+/// How many layers `width` × `height` an artwork being opened holds decoded at once (being
+/// decoded, or waiting to go up): an eighth of the textures' `budget` at most, one at least, and
+/// no more than a few readers keep busy.
+fn layers_at_once(budget: u64, width: u32, height: u32) -> usize {
+    const MOST: usize = 6;
+    let per = (u64::from(width) * u64::from(height) * 4).max(1);
+    if budget == 0 { MOST } else { usize::try_from(budget / 8 / per).unwrap_or(MOST).clamp(1, MOST) }
+}
+
+/// A canvas being painted: the document, the brush, the input and the renderer.
+#[derive(uniffi::Object)]
+pub struct CanvasSession {
+    pub(crate) shared: Arc<Shared>,
+    /// Itself, for what it hands plugins told of an event.
+    me: std::sync::Weak<CanvasSession>,
+}
+
+impl CanvasSession {
+    /// Tells the plugins on `hook` (an event's) that it happened: each acts at once, as one step
+    /// of its own. Not while a plugin is changing the artwork itself: its changes tell nothing.
+    pub(crate) fn tell_plugins(&self, hook: plugin_run::Hook) {
+        let hooks = {
+            let st = self.shared.lock();
+            if st.plugin_stepping > 0 {
+                return;
+            }
+            st.hooks.clone()
+        };
+        let (Some(hooks), Some(me)) = (hooks, self.me.upgrade()) else { return };
+        if !hooks.listens(hook) {
+            return;
+        }
+        let _step = self.plugin_step();
+        hooks.tell(hook, me);
+    }
+}
+
+#[uniffi::export]
+impl CanvasSession {
+    /// A new artwork of `width` × `height` pixels.
+    #[uniffi::constructor]
+    pub fn new(width: u32, height: u32) -> Arc<CanvasSession> {
+        let most = procraft_engine::document::canvas_edge_most();
+        CanvasSession::with_document(
+            Document::new(width.min(most), height.min(most)),
+            DEFAULT_NAME.to_owned(),
+            Vec::new(),
+        )
+    }
+}
+
+/// What a new artwork is called.
+pub(crate) const DEFAULT_NAME: &str = "Untitled Artwork";
+
+impl CanvasSession {
+    /// A session on `doc`, with saved pixels for its layers.
+    pub(crate) fn with_document(
+        doc: Document,
+        name: String,
+        pixels: Vec<(procraft_engine::document::LayerId, Vec<u8>)>,
+    ) -> Arc<CanvasSession> {
+        #[cfg(test)]
+        open_marks::tests::while_building();
+        device::start_log();
+        let shipped = stock_library::shipped();
+        let shelf = brush_library::LibrarySet::shipped(&shipped);
+        // the round pen to paint, the soft airbrush to erase, the round brush to smudge
+        let [paint_brush, erase_brush, smudge_brush] =
+            [(1, 0), (3, 0), (2, 0)].map(|origin| brush_library::place_of(&shelf, origin));
+        let state = State {
+            doc,
+            view: None,
+            view_motion: None,
+            key_drag: None,
+            window_size: (1, 1),
+            reconfigure: false,
+            wide_colour_allowed: true,
+            tool: ToolKind::Paint,
+            previous_tool: None,
+            text_edit: None,
+            text_drawn: None,
+            text_steps: Vec::new(),
+            recording: None,
+            layer_steps: Vec::new(),
+            last_cut: None,
+            laid: std::collections::HashMap::new(),
+            lays: [0; 2],
+            drawn_items: std::cell::RefCell::new(Vec::new()),
+            items_asked: std::cell::Cell::new(0),
+            sharp: sharp::Sharp::default(),
+            lay_to: None,
+            layer_data_unread: std::collections::HashSet::new(),
+            pending_stores: Vec::new(),
+            pour: None,
+            reveal: None,
+            reduce_motion: false,
+            recolor: None,
+            crop_undo: None,
+            selection_visibility: 0.25,
+            brush_on_screen: false,
+            hooks: None,
+            picker_program: None,
+            plugin_artwork: None,
+            plugin_opened: None,
+            sound_heard: None,
+            sound_hover: None,
+            input: procraft_engine::stroke::InputSettings::default(),
+            crop_redo: None,
+            library: shelf,
+            libraries: brush_libraries::Libraries::default(),
+            shipped,
+            fallback: Brush::round_pen(),
+            paint_brush,
+            erase_brush,
+            smudge_brush,
+            set_choices: Vec::new(),
+            recent_brushes: Vec::new(),
+            pinned_brushes: Vec::new(),
+            quick_brushes: Vec::new(),
+            sliders: HashMap::new(),
+            strokes: 0,
+            preview: None,
+            drawn_previews: Default::default(),
+            color: [0.0, 0.0, 0.0],
+            secondary: [1.0, 1.0, 1.0],
+            colour_history: None,
+            stroke: None,
+            second: None,
+            gpu: None,
+            canvas: None,
+            scene: None,
+            x_ray: false,
+            needs_frame: false,
+            frame_due: None,
+            frame_spacing: None,
+            holding_frames: false,
+            frame_held: false,
+            stop: false,
+            hidden: false,
+            projection_size: (1, 1),
+            projection_stop: false,
+            frames: 0,
+            frame_drawn_at: None,
+            lapse_wanted: None,
+            lapse_keeper: crate::timelapse::FrameKeeper::default(),
+            pad_strokes: None,
+            airbrush: None,
+            ahead: false,
+            ahead_of: Vec::new(),
+            predicting: false,
+            pressing: pressure::Pressing::default(),
+            filling: None,
+            engine_asking: plugin_brushes::Asking::default(),
+            grain_store: grain_store::GrainStore::default(),
+            library_kept: None,
+            plugin_stepping: 0,
+            engine_studio: None,
+            brushes_changed: false,
+            pad_sample: false,
+            sphere: None,
+            frame_interval_ms: 0.0,
+            error: None,
+            display_scale: 2.0,
+            interface_size: 1.0,
+            grey_view: false,
+            plugin_look: None,
+            plugin_dim: 0.0,
+            plugin_paper: None,
+            plugin_sets: None,
+            brushes_dir: None,
+            paper_picture: None,
+            plugin_surround: None,
+            surround_picture: None,
+            plugin_values: std::collections::BTreeMap::new(),
+            more_references: Vec::new(),
+            reference_canvas: None,
+            grid_origin: None,
+            light: false,
+            pending_doc: None,
+            pending_name: None,
+            info: project::ArtworkInfo {
+                created_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0)),
+                ..project::ArtworkInfo::default()
+            },
+            tracking_since: None,
+            revision: 0,
+            transform: None,
+            transform_items: None,
+            transform_mode: procraft_engine::transform::TransformMode::Freeform,
+            interpolation: transform::Interpolation::Bilinear,
+            transform_guides: transform::GuideSettings::default(),
+            snap_pending: None,
+            selection: None,
+            saved_selections: Vec::new(),
+            selection_display: selection::SelectionDisplay::Stripes,
+            display_lut: None,
+            selection_before: None,
+            colour_source: None,
+            feather_base: None,
+            feather_edge: false,
+            selection_outlines: Vec::new(),
+            adjusting: false,
+            adjust: adjusting::Adjusting::default(),
+            filters: plugin_filter::Filters::default(),
+            filter_layers: filter_layers::FilterLayers::default(),
+            crop_edit: crop_edit::CropEdit::default(),
+            last_filter: None,
+            liquify: liquify::LiquifyRun::default(),
+            liquify_steps: liquify_steps::Steps::default(),
+            liquify_kept: None,
+            liquify_set_aside: false,
+            studio: None,
+            studio_second: false,
+            pencil: false,
+            cloning: false,
+            simplified_undos: true,
+            clone_sliders: DEFAULT_SLIDERS,
+            clone_source: None,
+            clone_offset: None,
+            last_drag: None,
+            drawn: Vec::new(),
+            drawn_moving: 0.0,
+            drawn_samples: Vec::new(),
+            drawn_at: 0.0,
+            shape: None,
+            began: None,
+            last_stroke: None,
+            kept_shape: None,
+            unkept_shape: None,
+            force_assist: false,
+            assist_from: None,
+            assist_angle: None,
+            guide_before: None,
+            name,
+            pending_pixels: project::opened(pixels),
+            canvas_failed: false,
+            open_mark: None,
+            unreadable: std::collections::HashSet::new(),
+            unreadable_untold: Vec::new(),
+            closed: false,
+            fit_insets: [0.0; 4],
+            room_insets: [0.0; 4],
+            backdrops: Vec::new(),
+            backdrop_windows: Vec::new(),
+            turns: 0,
+            screen_follow: 0.0,
+            turns_follow_view: true,
+            reference_window: Default::default(),
+            reference_picture: None,
+        };
+        Arc::new_cyclic(|me| CanvasSession {
+            me: me.clone(),
+            shared: Arc::new(Shared {
+                state: parking_lot::Mutex::new(state),
+                wake: parking_lot::Condvar::new(),
+                thread: Mutex::new(None),
+                projection: Mutex::new(None),
+                saving: Mutex::new(project::Saved::default()),
+                edits_saved: std::sync::atomic::AtomicU64::new(project::NOT_SAVED),
+                export_progress: std::sync::atomic::AtomicU32::new(0),
+                save_failure: Mutex::new((None, false)),
+                found_full: std::sync::atomic::AtomicBool::new(false),
+                touches: Mutex::new(touch::Touches::default()),
+                pad_sync: Mutex::new(studio::PadSync::default()),
+                studio_previews: std::sync::atomic::AtomicU64::new(0),
+                previews_drawn: std::sync::atomic::AtomicU64::new(0),
+                preview_drawn_at: std::sync::atomic::AtomicU64::new(0),
+                previews_pending: std::sync::atomic::AtomicU64::new(0),
+                previews_watched: std::sync::atomic::AtomicBool::new(false),
+                holder: held::Holder::default(),
+                counts: activity::Counts::default(),
+                nudge: Arc::new(activity::Nudge::default()),
+                queued: parking_lot::Mutex::new(QueuedInput::default()),
+                input_queued: std::sync::atomic::AtomicBool::new(false),
+                cursor: cursor_turn::CursorTurns::default(),
+                lands_on: pour::LandsOn::default(),
+                _alive: activity::Alive::new(),
+                folders: Mutex::new(None),
+            }),
+        })
+    }
+}
+
+#[uniffi::export]
+impl CanvasSession {
+    /// Starts drawing into the window `window` (an id from `NativeWindows.acquire`, or on iPadOS
+    /// from `acquire_layer`), `width` × `height` pixels. The session owns the window from
+    /// here on.
+    pub fn attach_window(&self, window: u64, width: u32, height: u32) -> Result<(), MobileError> {
+        self.detach_window();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let native =
+                window::take(window).ok_or_else(|| MobileError::Window { reason: format!("no window {window}") })?;
+            {
+                let mut st = self.shared.lock();
+                st.window_size = (width.max(1), height.max(1));
+                st.place_view();
+                st.stop = false;
+                st.reconfigure = true;
+                self.shared.frame(&mut st);
+            }
+            let shared = Arc::clone(&self.shared);
+            let handle = std::thread::Builder::new()
+                .name("procraft-render".to_owned())
+                .spawn(move || {
+                    // a panic (in a driver's wrapper, say) leaves the canvas saying it can't draw
+                    // rather than waiting on a thread that is gone
+                    let run = Arc::clone(&shared);
+                    if let Err(panic) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || render::run(run, native)))
+                    {
+                        let reason = format!("the renderer stopped: {}", procraft_gpu::panic_message(panic.as_ref()));
+                        log::error!("render thread: {reason}");
+                        shared.lock().error = Some(reason);
+                    }
+                })
+                .map_err(|e| MobileError::Window { reason: e.to_string() })?;
+            *self.shared.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let _ = (width, height);
+            Err(MobileError::Window { reason: format!("windows are the tablet apps' only (asked for {window})") })
+        }
+    }
+
+    pub fn resize_window(&self, width: u32, height: u32) {
+        let mut st = self.shared.lock();
+        let size = (width.max(1), height.max(1));
+        if st.window_size != size {
+            st.window_size = size;
+            st.reconfigure = true;
+            self.shared.frame(&mut st);
+        }
+    }
+
+    /// Stops drawing and lets go of the window (call before the platform destroys it). Returns
+    /// once the render thread has finished.
+    pub fn detach_window(&self) {
+        let handle = self.shared.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            {
+                let mut st = self.shared.lock();
+                st.stop = true;
+                self.shared.wake.notify_all();
+            }
+            let _ = handle.join();
+            self.shared.lock().stop = false;
+        }
+    }
+
+    /// A stroke starts: `samples` are its first input.
+    pub fn stroke_begin(&self, pointer: PointerKind, samples: Vec<PenSample>) {
+        // the brush's pictures still to be drawn (it was chosen just now) drawn before the canvas is
+        // held, so that the frames go on meanwhile
+        let pictures = {
+            let st = self.shared.lock();
+            let tool = if pointer == PointerKind::StylusEraser { ToolKind::Erase } else { st.tool };
+            crate::brushes::pictures_to_draw(st.brush(tool))
+        };
+        crate::brushes::draw_these(&pictures);
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        self.shared.forget_painted_turn();
+        // (input left waiting by a stroke that has gone is for no stroke now)
+        self.shared.drop_queued_input();
+        // pressed as plugins say, before anything takes them
+        let mut samples = samples;
+        st.press(Some(pointer), &mut samples);
+        // a plugin's own artwork takes its strokes itself
+        if st.plugin_touch(plugin_artwork::Phase::Down, &samples) {
+            self.shared.frame(st);
+            return;
+        }
+        // a plugin changing the artwork: this stroke would join its step
+        if st.plugin_stepping > 0 {
+            return;
+        }
+        // radial symmetry in as many parts as a plugin says, for this stroke
+        st.doc.guide.radial = st.hooks.as_ref().and_then(|hooks| hooks.radial_segments());
+        // a fill still spreading in shows all of itself before anything is drawn over it
+        st.end_reveal();
+        // the graphics stopped (perhaps while the app was away, its notice long gone): nothing
+        // drawn will show, so each stroke tells it again
+        if st.gpu.as_ref().is_some_and(Gpu::is_lost) {
+            st.crop_edit.lost_told = false;
+        }
+        if let Some(kept) = st.pad_strokes.as_mut() {
+            kept.push((pointer, samples.clone()));
+        }
+        // a layer being transformed or adjusted takes no paint, unless the adjustment is painted on
+        if st.transform.is_some() || (st.adjusting && !st.pencil) {
+            return;
+        }
+        if st.adjusting {
+            st.pencil_stroke(pointer, &samples);
+            self.shared.frame(st);
+            return;
+        }
+        // on a model the stroke is drawn on the screen and carried onto it
+        if st.scene_shown() {
+            st.scene_stroke_begin(pointer, &samples);
+            self.shared.frame(st);
+            return;
+        }
+        let current = st.doc.current();
+        st.finish_stroke();
+        st.settle();
+        // locked layers, those that don't show (hidden themselves or by a group, or left out
+        // while another is shown alone), groups, text layers and plugins' layers their plugins
+        // can't take strokes on take no paint
+        if st.doc.is_locked(current)
+            || st.plugin_layer_off(current)
+            || st.doc.unseen(current).is_some()
+            || st.doc.layer(current).is_none_or(|l| {
+                l.kind == procraft_engine::document::LayerKind::Group || l.text.is_some() || l.filter.is_some()
+            })
+        {
+            return;
+        }
+        let tool = if pointer == PointerKind::StylusEraser { ToolKind::Erase } else { st.tool };
+        let (brush, mut style, diameter) = st.stroke_brush(tool, current);
+        // one a plugin says fills what it encloses is laid as a plain stroke's paint, alone, at
+        // the brush's opacity times the slider's
+        let fill = st.fill_asked(tool, pointer, current);
+        if fill.is_some() {
+            style = style.as_fill();
+            style.opacity = st.brush(tool).opacity(st.sliders(tool).opacity);
+        }
+        let second = st.second_brush(tool, current, &brush, &style).filter(|_| fill.is_none());
+        let diameter = diameter * st.brush_scale();
+        st.strokes = st.strokes.wrapping_add(1);
+        // the tool's brush is one of the Recent set's now (unless pinned there)
+        st.note_recent(st.brush_ref(tool));
+        st.info.strokes = st.info.strokes.saturating_add(1);
+        let seed = st.strokes.wrapping_mul(0x9e37_79b9);
+        // a fill whose brush starts its grain somewhere new each stroke (Offset jitter) starts it
+        // at a place of this stroke's own
+        if fill.is_some() && brush.setting("grain_offset_jitter") >= 0.5 {
+            style.grain_start = grain_start(seed);
+        }
+        // input read in whole pixels is evened out over the steps a slow line goes in, which keeps
+        // what is laid for good a stretch behind the pen: only for a stroke the canvas shows on to
+        // the pen meanwhile (its tip), not for paint laid in place (a smudge, wet paint) or a dual
+        // brush, which show no more than is laid
+        let shown_ahead = !style.in_place() && second.is_none();
+        let whole_pixels = st.whole_pixels(&samples).filter(|_| shown_ahead);
+        let make = |st: &State, brush: Brush, diameter: f32, seed: u32| {
+            let preview_tilt = brush.setting("preview_tilt") >= 0.5;
+            let builder = StrokeBuilder::with_seed(brush, diameter, pointer.into(), seed)
+                .scaled(st.brush_scale())
+                .with_input(st.input.clone())
+                .on_view_turned(st.view.map_or(0.0, |v| v.rotation()))
+                .on_canvas_made_turned(st.doc.made_turns)
+                .seen_at(st.view.map_or(1.0, |v| v.zoom()) / st.display_scale);
+            let mut builder = st.pressing.applied(builder, st.canvas_per_point());
+            if let Some(zoom) = whole_pixels {
+                builder = builder.read_in_whole_pixels(zoom);
+            }
+            if st.pad_strokes.is_some() {
+                // on the studio's pad the lean moves no stamps, and the tilt switches act only
+                // when the brush previews tilt
+                builder = builder.on_pad(preview_tilt);
+            }
+            if st.pad_sample {
+                // the pad's sample scribble is drawn as given: its path whatever the brush's
+                // streamline, its pressure as it comes (its pace still counts)
+                builder = builder.exact_path();
+            }
+            builder
+        };
+        let mut builder = make(st, brush.clone(), diameter, seed);
+        let mut second_builder =
+            second.as_ref().map(|(b, _, d)| make(st, b.clone(), d * st.brush_scale(), seed ^ 0x5eed_0002));
+        // a brush a plugin's brush engine made is drawn by it while it is on: its stamps, how they
+        // are laid and its second stroke are the engine's
+        let first = st.to_canvas(samples.get(..1).unwrap_or_default()).first().map(|s| (s.pos.x, s.pos.y));
+        let outside = if fill.is_none() {
+            st.outside_stroke(&brush, tool, current, pointer, diameter, seed, first)
+        } else {
+            None
+        };
+        st.airbrush = outside.as_ref().and_then(|o| o.airbrush).zip(samples.last()).map(|(ms, last)| {
+            let every = f64::from(ms) * 0.5;
+            (every, *last, last.time_ms + every)
+        });
+        let laid = match outside {
+            Some(o) => {
+                builder = builder.with_engine(Box::new(o.first));
+                second_builder = o.second.as_ref().map(|_| {
+                    make(st, brush.clone(), diameter, seed ^ 0x5eed_0002).with_engine(Box::new(o.second_half))
+                });
+                Some((o.style, o.second))
+            }
+            None => None,
+        };
+        let canvas_samples = st.to_canvas(&samples);
+        st.assist_from = canvas_samples.first().map(|s| s.pos);
+        st.assist_angle = None;
+        let canvas_samples = st.assisted(canvas_samples);
+        // on a plugin's layer it is recorded as it goes (not on the brush studio's pad)
+        st.recording = None;
+        if st.pad_strokes.is_none() {
+            st.begin_recording(current, tool, pointer, seed, whole_pixels, &canvas_samples);
+        }
+        st.drawn.clear();
+        st.drawn_moving = 0.0;
+        st.drawn_samples.clear();
+        st.remember_input(&canvas_samples);
+        // painted and erased strokes can be made shapes once they end
+        st.last_stroke = None;
+        st.kept_shape = None;
+        st.unkept_shape = None;
+        // a dual brush's second, to draw again with it (not a brush engine's, which draws its own)
+        let second_again = match (&laid, &second, &second_builder) {
+            (None, Some((_, stroke, _)), Some(fresh)) => {
+                Some(quickshape::SecondAgain { stroke: *stroke, fresh: fresh.clone() })
+            }
+            _ => None,
+        };
+        st.began = (matches!(tool.stroke_tool(), StrokeTool::Paint | StrokeTool::Erase) && fill.is_none()).then(|| {
+            Box::new(quickshape::LastStroke {
+                layer: current,
+                // as it was laid: a brush engine's, its tips
+                style: laid.as_ref().map_or(style, |(laid, _)| *laid),
+                brush: brush.clone(),
+                diameter,
+                pointer,
+                drawn: Vec::new(),
+                pace: quickshape::SAMPLE_PACE,
+                stroke: 0,
+                fresh: (second.is_none() || second_again.is_some()).then(|| builder.clone()),
+                second: second_again,
+                samples: Vec::new(),
+                line: builder.clone(),
+                seed,
+            })
+        });
+        // a fill's path goes on with the stroke's
+        match fill {
+            Some(shown) => st.begin_fill(shown, &builder, &canvas_samples),
+            None => st.filling = None,
+        }
+        let Some(canvas) = st.canvas.as_mut() else { return };
+        let (style, second) = match laid {
+            Some(laid) => laid,
+            None => (style, second.map(|(_, s, _)| s)),
+        };
+        match second {
+            Some(second) => canvas.begin_dual_stroke(current, style, second),
+            None => canvas.begin_stroke(current, style),
+        }
+        canvas.brush_across(diameter);
+        // paint laid in place lays its stamps for good as they come: those its start taper changes
+        // are laid once they no longer change, so that its end lays again only what that changes
+        if style.paints_in_place() && !canvas.shows_tip() && !canvas.is_pencil() {
+            builder.hold_start();
+            if let Some(second) = second_builder.as_mut() {
+                second.hold_start();
+            }
+        }
+        // and so does a stroke shown with a tip whose start taper doesn't show in one (a classic
+        // one, eased over the points around), those held back shown in its tip meanwhile: its end
+        // laid all of it again, for a big brush a tenth of a second or more
+        if canvas.shows_tip() && !builder.shows_tip() {
+            builder.hold_start();
+        }
+        // (paint laid in place keeps marks to go back to only if its end may lay it again)
+        canvas.may_lay_again(builder.end_may_change_laid());
+        // (and a dual brush's second keeps marks to go back to only if its end may lay it again)
+        if let Some(second) = second_builder.as_ref() {
+            canvas.second_may_lay_again(second.end_may_change_laid());
+        }
+        // (a fill shown as it grows lays no stamps: the next frame shows its region)
+        if fill != Some(lasso_fill::FillShown::Growing) {
+            draw_samples(canvas, &mut builder, second_builder.as_mut(), &canvas_samples, &st.doc.stroke_guide(), false);
+        }
+        st.stroke = Some(Box::new(builder));
+        st.second = second_builder.map(Box::new);
+        st.ahead = false;
+        st.ahead_of.clear();
+        self.shared.note_painted_turn(st);
+        self.shared.frame(st);
+    }
+
+    /// More input for the stroke (including the samples batched in between). While something holds
+    /// the canvas (a frame laying a stroke's paint, which on a slow GPU takes a while) the samples
+    /// wait in a queue of their own, taken all together by the next frame or the next input: the
+    /// pen is never held up by the GPU's work, nor does each event's work pile up behind it.
+    pub fn stroke_add(&self, samples: Vec<PenSample>) {
+        let Some(mut guard) = self.shared.try_lock() else {
+            self.shared.queue_input(samples, false);
+            return;
+        };
+        let st = &mut *guard;
+        let samples = self.shared.with_queued(samples);
+        self.shared.add_samples(st, samples);
+    }
+
+    /// Where the input is predicted to go next: drawn ahead of the stroke until the next input,
+    /// never kept. Waiting for the canvas, only the newest is kept (see
+    /// [`CanvasSession::stroke_add`]).
+    pub fn stroke_predict(&self, samples: Vec<PenSample>) {
+        let samples = self.pen_predicted(samples);
+        let Some(mut guard) = self.shared.try_lock() else {
+            self.shared.queue_input(samples, true);
+            return;
+        };
+        let st = &mut *guard;
+        self.shared.take_queued_input(st);
+        self.shared.predict_samples(st, samples);
+    }
+}
+
+impl Shared {
+    /// `samples` after the samples waiting for the canvas (taken with them, their prediction
+    /// dropped).
+    fn with_queued(&self, samples: Vec<PenSample>) -> Vec<PenSample> {
+        if !self.input_waiting() {
+            return samples;
+        }
+        let mut queued = self.queued.lock();
+        self.input_queued.store(false, std::sync::atomic::Ordering::Release);
+        let mut all = std::mem::take(&mut queued.samples);
+        queued.predicted = None;
+        all.extend(samples);
+        all
+    }
+
+    /// More input for the stroke, the canvas held (see [`CanvasSession::stroke_add`]).
+    fn add_samples(&self, st: &mut State, samples: Vec<PenSample>) {
+        let mut samples = samples;
+        st.press(None, &mut samples);
+        if st.plugin_touch(plugin_artwork::Phase::Moved, &samples) {
+            self.frame(st);
+            return;
+        }
+        if st.plugin_stepping > 0 {
+            return;
+        }
+        if st.scene_shown() {
+            st.scene_stroke_add(&samples, false);
+            self.frame(st);
+            return;
+        }
+        st.keep_pad_input(&samples);
+        if let (Some(airbrush), Some(last)) = (st.airbrush.as_mut(), samples.last()) {
+            airbrush.1 = *last;
+        }
+        let canvas_samples = st.assisted(st.to_canvas(&samples));
+        // a snapped shape turns and grows with the pen still holding it
+        if st.shape.is_some() {
+            if let Some(to) = canvas_samples.iter().rev().find(|s| s.is_finite()).map(|s| s.pos)
+                && st.follow_shape(to)
+            {
+                self.frame(st);
+            }
+            return;
+        }
+        st.remember_input(&canvas_samples);
+        st.read_finer(&samples);
+        if let Some(recording) = st.recording.as_mut().filter(|_| st.stroke.is_some()) {
+            recording.add(&canvas_samples);
+        }
+        // a brush engine told the colours under the dabs it asked about before its next samples
+        st.tell_under();
+        // a fill shown as it grows: the next frame shows its region
+        if st.fill_add(&canvas_samples) {
+            self.frame(st);
+            return;
+        }
+        let (Some(builder), Some(canvas)) = (st.stroke.as_mut(), st.canvas.as_mut()) else { return };
+        // while the platform predicts input, what runs ahead waits for the frame (its prediction
+        // follows these samples): on to the input, until a prediction comes
+        let later = st.predicting;
+        if draw_samples(canvas, builder, st.second.as_deref_mut(), &canvas_samples, &st.doc.stroke_guide(), later) {
+            st.ahead = later;
+            // (a prediction made before these samples no longer runs ahead of them)
+            st.ahead_of.clear();
+            st.redraw_painted_on();
+            self.frame(st);
+        }
+        self.note_painted_turn(st);
+    }
+
+    /// Where the input is predicted to go next, the canvas held (see
+    /// [`CanvasSession::stroke_predict`]).
+    fn predict_samples(&self, st: &mut State, samples: Vec<PenSample>) {
+        let mut samples = samples;
+        st.press_predicted(&mut samples);
+        if st.scene_shown() {
+            return;
+        }
+        // a snapped shape is drawn whole: nothing runs ahead of it, nor of a fill as it grows
+        if st.shape.is_some() || st.filling.as_ref().is_some_and(|f| f.shown == lasso_fill::FillShown::Growing) {
+            return;
+        }
+        let canvas_samples = st.to_canvas(&samples);
+        st.predicting = !canvas_samples.is_empty();
+        if st.stroke.is_none() || st.canvas.is_none() {
+            return;
+        }
+        // what runs ahead is worked out at the next frame, on to the newest prediction (and what
+        // the samples before left to run ahead with it): a pen's events come faster than frames
+        st.ahead_of = canvas_samples;
+        st.ahead = true;
+        self.frame(st);
+    }
+}
+
+#[uniffi::export]
+impl CanvasSession {
+    /// The stroke ends (the pen or finger lifted) after `samples`.
+    pub fn stroke_end(&self, samples: Vec<PenSample>) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        self.shared.forget_painted_turn();
+        // (the input waiting for the canvas came before)
+        self.shared.take_queued_input(st);
+        let mut samples = samples;
+        st.press(None, &mut samples);
+        st.airbrush = None;
+        if st.plugin_touch(plugin_artwork::Phase::Up, &samples) {
+            self.shared.frame(st);
+            return;
+        }
+        if st.plugin_stepping > 0 {
+            return;
+        }
+        // a paint stroke's colour goes into the history (painting an adjustment on uses none)
+        if st.tool == ToolKind::Paint
+            && !st.adjusting
+            && let Some(history) = &st.colour_history
+        {
+            history.painted(history::hex(st.color));
+        }
+        if st.scene_shown() {
+            st.scene_stroke_add(&samples, true);
+            self.shared.frame(st);
+            return;
+        }
+        st.keep_pad_input(&samples);
+        let canvas_samples = st.assisted(st.to_canvas(&samples));
+        // a snapped shape stays open to be edited, until the next thing done keeps it
+        if st.shape.is_some() {
+            if let Some(to) = canvas_samples.iter().rev().find(|s| s.is_finite()).map(|s| s.pos) {
+                st.follow_shape(to);
+            }
+            st.let_go_shape();
+            self.shared.frame(st);
+            return;
+        }
+        // (painted into an open adjustment, it tells no plugin: what one did would end it)
+        let tells = !st.adjusting;
+        st.tell_under();
+        st.engine_asking = plugin_brushes::Asking::default();
+        st.read_finer(&samples);
+        st.ahead = false;
+        st.ahead_of.clear();
+        // a stroke filling what it encloses fills it
+        if !st.end_fill(&canvas_samples) {
+            let (Some(mut builder), Some(canvas)) = (st.stroke.take().map(|b| *b), st.canvas.as_mut()) else { return };
+            let mut second = st.second.take().map(|b| *b);
+            lift_samples(canvas, &mut builder, second.as_mut(), &canvas_samples, &st.doc.stroke_guide());
+            match st.recording.take() {
+                // on a plugin's layer, handed to the plugin
+                Some(mut recording) => {
+                    recording.lift(&canvas_samples);
+                    st.end_recorded(recording, builder, second);
+                }
+                None => close_stroke(canvas, builder, second, &st.doc.stroke_guide()),
+            }
+        }
+        st.redraw_painted_on();
+        st.bake_painted_on();
+        st.remember_last_stroke();
+        // plugins told it was kept, before the next touch is taken: whether any listens is asked
+        // now, as taking the canvas again after would wait on the frame laying the stroke
+        let told = tells && st.hooks.as_ref().is_some_and(|h| h.listens(plugin_run::Hook::StrokeKept));
+        self.shared.frame(st);
+        drop(guard);
+        if told {
+            self.tell_plugins(plugin_run::Hook::StrokeKept);
+        }
+    }
+
+    /// Drops the stroke (a second finger turned it into a gesture).
+    pub fn stroke_cancel(&self) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        self.shared.forget_painted_turn();
+        self.shared.drop_queued_input();
+        st.airbrush = None;
+        if st.plugin_touch(plugin_artwork::Phase::Off, &[]) {
+            self.shared.frame(st);
+            return;
+        }
+        if st.scene_shown() {
+            st.scene_stroke_cancel();
+            self.shared.frame(st);
+            return;
+        }
+        if let Some(kept) = st.pad_strokes.as_mut() {
+            kept.pop();
+        }
+        st.stroke = None;
+        st.ahead = false;
+        st.ahead_of.clear();
+        st.second = None;
+        st.shape = None;
+        st.began = None;
+        st.recording = None;
+        st.filling = None;
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.cancel_stroke();
+            // what it painted on is in the adjustment's mask: start that again
+            st.restart_painted_on(None);
+            self.shared.frame(st);
+        }
+    }
+
+    /// A step of a two-finger gesture (see `View::gesture`).
+    pub fn view_gesture(&self, pivot_x: f32, pivot_y: f32, pan_x: f32, pan_y: f32, scale: f32, rotation: f32) {
+        let mut st = self.shared.lock();
+        // the fingers take the canvas from wherever it was settling to
+        st.view_motion = None;
+        if st.scene_picture_under((pivot_x, pivot_y)) == Some(true) {
+            drop(st);
+            self.model_picture_move(pan_x, pan_y, scale, rotation);
+            return;
+        }
+        if st.scene_shown() {
+            st.scene_gesture(Vec2::new(pan_x, pan_y), scale);
+            self.shared.frame(&mut st);
+            return;
+        }
+        if let Some(view) = st.view.as_mut() {
+            view.gesture(Vec2::new(pivot_x, pivot_y), Vec2::new(pan_x, pan_y), scale, rotation);
+            self.shared.frame(&mut st);
+        }
+    }
+
+    /// Shows the canvas in perceptual greys (`on`), to judge its values, or in colour: only as
+    /// the window shows it, not as it is exported, recorded or picked from.
+    pub fn set_grey_view(&self, on: bool) {
+        let mut st = self.shared.lock();
+        if st.grey_view != on {
+            st.grey_view = on;
+            self.shared.frame(&mut st);
+        }
+    }
+
+    pub fn grey_view(&self) -> bool {
+        self.shared.lock().grey_view
+    }
+
+    /// Whether the system asks for less motion (Reduce Motion, animations off): a dropped colour's
+    /// fill then shows at once instead of spreading in.
+    pub fn set_reduce_motion(&self, reduce: bool) {
+        self.shared.lock().reduce_motion = reduce;
+    }
+
+    /// How many frames a second the screen shows at most (its fastest refresh): frames are drawn
+    /// no more often than that (a little more, so none is missed), however fast input comes.
+    pub fn set_refresh_rate(&self, hertz: f32) {
+        self.shared.lock().frame_spacing = crate::frame::frame_spacing(hertz);
+    }
+
+    /// The app shows (`shown`), or has gone away (into the background, its window out of sight):
+    /// while away nothing is drawn, even if the window lingers, and the autosave rests (the app
+    /// saves as it goes); shown again, a frame is drawn at once.
+    pub fn set_shown(&self, shown: bool) {
+        let mut st = self.shared.lock();
+        if st.hidden == !shown {
+            return;
+        }
+        st.hidden = !shown;
+        if shown {
+            self.shared.frame(&mut st);
+        }
+    }
+
+    /// What the session has done by itself since it began: frames drawn, the render thread's
+    /// wakeups and retries, and the autosave's looks for changes. Unchanged over a time nothing
+    /// changed on screen, or the app was away, means it did nothing meanwhile.
+    pub fn activity(&self) -> Activity {
+        self.shared.counts.now()
+    }
+
+    /// How many window pixels make one interface point (the screen's density).
+    pub fn set_display_scale(&self, pixels_per_point: f32) {
+        if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+            let mut st = self.shared.lock();
+            st.display_scale = pixels_per_point;
+            self.shared.frame(&mut st);
+        }
+    }
+
+    /// How big the interface shows beside the screen's density (1: as measured). The canvas, its
+    /// brushes and how far a gesture goes stay as they are: only the handles the interface draws
+    /// over the canvas take touches where they show.
+    pub fn set_interface_size(&self, size: f32) {
+        if size.is_finite() && size > 0.0 {
+            let mut st = self.shared.lock();
+            if st.interface_size != size {
+                st.interface_size = size;
+                self.shared.frame(&mut st);
+            }
+        }
+    }
+
+    /// The surround's grid is fixed to the glass as the canvas is: its lines run from the panel's
+    /// own corner, so the window gives where the middle of one of them lands (window pixels) as
+    /// the display turns.
+    pub fn set_grid_origin(&self, x: f32, y: f32) {
+        if x.is_finite() && y.is_finite() {
+            let mut st = self.shared.lock();
+            st.grid_origin = Some([x, y]);
+            self.shared.frame(&mut st);
+        }
+    }
+
+    /// The light interface: the surround and its grid go light.
+    pub fn set_light_interface(&self, on: bool) {
+        let mut st = self.shared.lock();
+        st.light = on;
+        self.shared.frame(&mut st);
+    }
+
+    /// Whether the window may show the canvas in wide colour (Display P3) where the screen takes
+    /// it. Off, every canvas shows in sRGB (a Display P3 one clipped to it): for a screen whose
+    /// compositor blurs or dulls a wide-colour window.
+    pub fn set_wide_colour(&self, allowed: bool) {
+        let mut st = self.shared.lock();
+        if st.wide_colour_allowed != allowed {
+            st.wide_colour_allowed = allowed;
+            self.shared.frame(&mut st);
+        }
+    }
+
+    /// Whether the canvas shows in wide colour now (see [`State::wide_colour`]): the app's window
+    /// follows, so it is wide only while the canvas is.
+    pub fn shows_wide_colour(&self) -> bool {
+        self.shared.lock().wide_colour()
+    }
+
+    /// Fits the whole canvas in the window again, at once.
+    pub fn fit_view(&self) {
+        let mut st = self.shared.lock();
+        st.view_motion = None;
+        st.view = Some(st.fitted_view());
+        self.shared.frame(&mut st);
+    }
+
+    /// Fits the whole canvas in the window again, settling into place on a spring over
+    /// [`CanvasSession::view_settle_seconds`] (the view read meanwhile is where it has got to).
+    pub fn settle_to_fit(&self) {
+        let mut st = self.shared.lock();
+        let to = st.fitted_view();
+        st.view_motion =
+            st.view.map(|from| ViewMotion { from, to, start: std::time::Instant::now(), curve: ViewCurve::Settle });
+        if st.view_motion.is_none() {
+            st.view = Some(to);
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// Zooms to the canvas's actual size (a canvas pixel to a window pixel) about the middle of
+    /// the window, keeping its turn, settling into place as [`CanvasSession::settle_to_fit`] does.
+    pub fn settle_to_actual_size(&self) {
+        let mut st = self.shared.lock();
+        let Some(from) = st.view else { return };
+        let middle = Vec2::new(st.window_size.0 as f32 / 2.0, st.window_size.1 as f32 / 2.0);
+        let Some(to) =
+            from.screen_to_canvas(middle).and_then(|c| View::centred(c, 1.0, from.rotation(), st.window_size))
+        else {
+            return;
+        };
+        st.view_motion = Some(ViewMotion { from, to, start: std::time::Instant::now(), curve: ViewCurve::Settle });
+        self.shared.frame(&mut st);
+    }
+
+    /// Turns the canvas back upright about the middle of the window, keeping its zoom and what is
+    /// in the middle, settling into place as [`CanvasSession::settle_to_fit`] does. False if it
+    /// already was upright.
+    pub fn settle_upright(&self) -> bool {
+        let mut st = self.shared.lock();
+        let Some(from) = st.view.filter(|v| v.rotation().abs() > 1e-5) else { return false };
+        let middle = Vec2::new(st.window_size.0 as f32 / 2.0, st.window_size.1 as f32 / 2.0);
+        let Some(to) = from.screen_to_canvas(middle).and_then(|c| View::centred(c, from.zoom(), 0.0, st.window_size))
+        else {
+            return false;
+        };
+        st.view_motion = Some(ViewMotion { from, to, start: std::time::Instant::now(), curve: ViewCurve::Settle });
+        self.shared.frame(&mut st);
+        true
+    }
+
+    /// How far the canvas is turned on the screen, clockwise, in radians (-π to π): where a turn
+    /// under way is going.
+    pub fn view_turn(&self) -> f32 {
+        let st = self.shared.lock();
+        let view = st.view_motion.as_ref().map(|m| m.to).or(st.view);
+        view.map_or(0.0, |v| v.rotation())
+    }
+
+    /// Turns the canvas to `radians` (clockwise) about the middle of the window, keeping its zoom
+    /// and what is in the middle, settling into place as [`CanvasSession::settle_to_fit`] does.
+    /// False if it already was turned so, or there's no canvas to turn (a model shown).
+    pub fn turn_view_to(&self, radians: f32) -> bool {
+        let mut st = self.shared.lock();
+        if !radians.is_finite() || st.scene_shown() {
+            return false;
+        }
+        // turned about where a settling under way goes, from where it has got to
+        let Some(going) = st.view_motion.take().map(|m| m.to).or(st.view) else { return false };
+        let middle = Vec2::new(st.window_size.0 as f32 / 2.0, st.window_size.1 as f32 / 2.0);
+        let centred =
+            going.screen_to_canvas(middle).and_then(|c| View::centred(c, going.zoom(), radians, st.window_size));
+        let Some(to) = centred else { return false };
+        let from = st.view.unwrap_or(going);
+        if from == to {
+            return false;
+        }
+        st.view_motion = Some(ViewMotion { from, to, start: std::time::Instant::now(), curve: ViewCurve::Settle });
+        self.shared.frame(&mut st);
+        true
+    }
+
+    /// Whether a plugin on the gesture lock's hook keeps two-finger gestures, and a trackpad's
+    /// turning, from turning the canvas now (the canvas then doesn't snap onto a right angle as
+    /// they let go either).
+    pub fn gesture_turn_locked(&self) -> bool {
+        let hooks = self.shared.lock().hooks.clone();
+        hooks.is_some_and(|hooks| hooks.gesture_lock(crate::hooks::GESTURE_TURN))
+    }
+
+    /// The canvas let go turned within 5° of a right angle turns the rest of the way onto it about
+    /// the middle of the window, slowing to a stop: the less it moves the quicker (see
+    /// [`View::move_seconds`]), and at once with less motion asked for. True if it turns.
+    pub fn settle_turn(&self) -> bool {
+        let mut st = self.shared.lock();
+        if st.scene_shown() || st.view_motion.is_some() {
+            return false;
+        }
+        let Some(from) = st.view else { return false };
+        let middle = Vec2::new(st.window_size.0 as f32 / 2.0, st.window_size.1 as f32 / 2.0);
+        let (Some(to), Some(about)) = (from.snapped_turn(middle), from.screen_to_canvas(middle)) else {
+            return false;
+        };
+        let Some(seconds) = from.move_seconds(&to) else { return false };
+        let seconds = if st.reduce_motion { REDUCED_TURN_SECONDS } else { seconds };
+        st.view_motion =
+            Some(ViewMotion { from, to, start: std::time::Instant::now(), curve: ViewCurve::Turn { seconds, about } });
+        self.shared.frame(&mut st);
+        true
+    }
+
+    /// Fits the whole canvas in the window again, growing back into place over 0.3 s, slowing to
+    /// a stop (as leaving crop without cropping does).
+    pub fn ease_to_fit(&self) {
+        let mut st = self.shared.lock();
+        let to = st.fitted_view();
+        st.view_motion = st.view.map(|from| ViewMotion {
+            from,
+            to,
+            start: std::time::Instant::now(),
+            curve: ViewCurve::EaseOut(VIEW_EASE_SECONDS),
+        });
+        if st.view_motion.is_none() {
+            st.view = Some(to);
+        }
+        self.shared.frame(&mut st);
+    }
+
+    /// How long the view takes to settle into place.
+    pub fn view_settle_seconds(&self) -> f32 {
+        VIEW_SETTLE_SECONDS
+    }
+
+    /// Whether the view is still moving into place (what is drawn over the canvas follows it).
+    pub fn view_moving(&self) -> bool {
+        self.shared.lock().view_motion.is_some()
+    }
+
+    /// Whether the canvas is made (once the artwork is shown): until then nothing can read its
+    /// pictures (an animation's frames).
+    pub fn canvas_made(&self) -> bool {
+        self.shared.lock().canvas.is_some()
+    }
+
+    /// The frosted panels open over the canvas, five numbers each (left, top, right, bottom and
+    /// corner radius, window pixels): what is behind them is drawn blurred.
+    pub fn set_backdrops(&self, regions: Vec<f32>) {
+        self.set_glass(regions, Vec::new());
+    }
+
+    /// The same, with `windows` drawn over them, where the glass is thin: what is behind only
+    /// softens there.
+    pub fn set_glass(&self, regions: Vec<f32>, windows: Vec<f32>) {
+        let ((regions, _), (windows, _)) = (regions.as_chunks::<6>(), windows.as_chunks::<6>());
+        let mut st = self.shared.lock();
+        if st.backdrops != regions || st.backdrop_windows != windows {
+            st.backdrops = regions.to_vec();
+            st.backdrop_windows = windows.to_vec();
+            self.shared.frame(&mut st);
+        }
+    }
+
+    /// What fitting the canvas keeps clear of from now on (left, top, right, bottom, window
+    /// pixels): the interface, with Fit Canvas Inside Interface on.
+    pub fn set_fit_insets(&self, left: f32, top: f32, right: f32, bottom: f32) {
+        self.shared.lock().fit_insets = [left, top, right, bottom];
+    }
+
+    /// What the panels docked against the window's edges take from the drawing area from now on
+    /// (left, top, right, bottom, window pixels; see [`crate::PanelLayout::canvas_insets`]): fitting
+    /// keeps clear of it as of the fit insets, and as it changes the canvas goes with the drawing
+    /// area, moved by half the change of each side so that what was in its middle stays in its
+    /// middle; a canvas fitted as it was is fitted again. All 0, as with no plugin docking panels,
+    /// changes nothing.
+    pub fn set_room_insets(&self, left: f32, top: f32, right: f32, bottom: f32) {
+        let mut st = self.shared.lock();
+        let now = [left, top, right, bottom].map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+        if st.room_insets == now {
+            return;
+        }
+        let before = st.kept_clear();
+        let fitted = st.view.is_some_and(|v| views_alike(&v, &st.fitted_view()));
+        st.room_insets = now;
+        let after = st.kept_clear();
+        let Some(view) = st.view else { return };
+        st.view_motion = None;
+        st.view = Some(if fitted {
+            st.fitted_view()
+        } else {
+            let dx = ((after[0] - before[0]) - (after[2] - before[2])) / 2.0;
+            let dy = ((after[1] - before[1]) - (after[3] - before[3])) / 2.0;
+            View::from_affine(view.to_screen().then(procraft_engine::geom::Affine::translate(Vec2::new(dx, dy))))
+        });
+        self.shared.frame(&mut st);
+    }
+
+    /// Lets go of the canvas and everything it holds, on the GPU and off it (its layers, parked
+    /// or not, and a model's), once the artwork is saved and left: a large artwork's memory is
+    /// free at once rather than whenever this object is collected. Nothing is drawn after.
+    pub fn release_canvas(&self) {
+        let mut st = self.shared.lock();
+        st.closed = true;
+        st.canvas = None;
+        st.pending_pixels.clear();
+        st.scene = None;
+        // and the canvas the brushes' sample strokes are drawn on
+        st.preview = None;
+    }
+
+    /// Canvas Orientation Memory: on, the quarter turn the artwork is kept at (which it opens
+    /// at, and the gallery shows it at) follows its canvas's; off, it stays as it is. On at first.
+    pub fn set_orientation_memory(&self, on: bool) {
+        self.shared.lock().turns_follow_view = on;
+    }
+
+    /// A new artwork's canvas was made with the screen turned `turns` quarter turns clockwise from
+    /// upright (held as a portrait screen is): one made with the screen on its side lays its
+    /// brushes' shapes and moving grains as the upright screen would, turned with it (see
+    /// `Document::made_turns`). Told as it is made, before anything is drawn.
+    pub fn made_with_screen_turned(&self, turns: u32) {
+        let mut st = self.shared.lock();
+        st.doc.made_turns = u8::try_from(turns % 4).unwrap_or(0);
+    }
+
+    /// How far (quarter turns clockwise) the screen was turned from upright when the artwork's
+    /// canvas was made (see [`CanvasSession::made_with_screen_turned`]).
+    pub fn made_turns(&self) -> u32 {
+        u32::from(self.shared.lock().doc.made_turns)
+    }
+
+    /// How many quarter turns clockwise the gallery shows the artwork turned by, as it would be
+    /// kept now (see [`CanvasSession::save`]): as its canvas is turned, to the nearest.
+    pub fn shown_turns(&self) -> u32 {
+        u32::from(self.shared.lock().shown_turns())
+    }
+
+    /// The window turned with the device: the view turns by `rotation` (radians) about the
+    /// window's top-left corner and moves by `pan`, so the canvas stays where it was on the glass.
+    /// As [`CanvasSession::view_gesture`], but not counted as a turn of the canvas.
+    pub fn follow_screen_turn(&self, pan_x: f32, pan_y: f32, rotation: f32) {
+        {
+            let mut st = self.shared.lock();
+            if rotation.is_finite() && st.view.is_some() && !st.scene_shown() {
+                st.screen_follow = (st.screen_follow + rotation).rem_euclid(std::f32::consts::TAU);
+            }
+        }
+        self.view_gesture(0.0, 0.0, pan_x, pan_y, 1.0, rotation);
+    }
+
+    /// The tool chosen; the one it replaces is kept as the last used (a pen's "switch to the
+    /// previous tool" goes back to it).
+    pub fn set_tool(&self, tool: ToolKind) {
+        let mut st = self.shared.lock();
+        if st.tool != tool {
+            st.previous_tool = Some(st.tool);
+        }
+        st.tool = tool;
+        crate::brushes::warm_pictures([st.brush(tool)]);
+        st.load_brush_pictures();
+    }
+
+    /// The paint colour, sRGB 0..1 (red, green, blue).
+    pub fn color(&self) -> Vec<f32> {
+        self.shared.lock().color.to_vec()
+    }
+
+    /// The current tool's size slider, 0..1.
+    pub fn set_brush_size(&self, slider: f32) {
+        if slider.is_finite() {
+            self.shared.lock().sliders_mut().size = slider.clamp(0.0, 1.0);
+        }
+    }
+
+    /// The current tool's opacity slider, 0..1.
+    pub fn set_brush_opacity(&self, slider: f32) {
+        if slider.is_finite() {
+            self.shared.lock().sliders_mut().opacity = slider.clamp(0.0, 1.0);
+        }
+    }
+
+    /// The paint colour, sRGB 0..1. While text is edited, a colour chosen is also what is typed
+    /// from then on, and the characters chosen (if any are) change to it: the app reads the text
+    /// again ([`CanvasSession::layer_text`]) and draws it.
+    pub fn set_color(&self, r: f32, g: f32, b: f32) {
+        let c = [r, g, b].map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+        let changed = {
+            let mut st = self.shared.lock();
+            let changed = std::mem::replace(&mut st.color, c) != c;
+            // what Color Fill will fill shows in the colour
+            if changed && st.selection_display == selection::SelectionDisplay::ColourFill && st.selection.is_some() {
+                self.shared.frame(&mut st);
+            }
+            changed
+        };
+        if changed {
+            self.text_colour_chosen(c);
+        }
+    }
+
+    /// The app's colour history: each paint stroke's colour is added to it as the stroke ends.
+    pub fn use_colour_history(&self, history: std::sync::Arc<ColourHistory>) {
+        self.shared.lock().colour_history = Some(history);
+    }
+
+    /// The secondary colour, which brushes with secondary colour dynamics mix in.
+    pub fn set_secondary_color(&self, r: f32, g: f32, b: f32) {
+        let c = [r, g, b].map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 });
+        self.shared.lock().secondary = c;
+    }
+
+    /// Undoes the last step; returns what it was called, if it was named.
+    pub fn undo(&self) -> Option<String> {
+        // (nothing while a plugin changes the artwork: its step isn't one yet)
+        if self.shared.lock().plugin_stepping > 0 {
+            return None;
+        }
+        // a plugin's own artwork goes back through what it kept; the canvas's own steps (an action's,
+        // say) once it has none
+        if self.plugin_undo(true) == Some(true) {
+            return None;
+        }
+        self.await_pour();
+        self.shared.lock().end_reveal();
+        // transforming, the transform's own last change goes back: the canvas's steps wait until
+        // it ends (one taken back under it would leave the box over what is no longer there)
+        if self.shared.lock().transform.is_some() {
+            self.transform_apply(crate::transform::TransformAction::Undo);
+            return None;
+        }
+        // a picture being placed on a model goes first
+        if self.model_picture_box().is_some() {
+            self.model_picture_end(false);
+            return Some("new layer".to_owned());
+        }
+        // editing text, a change to its box's width goes back first, the text still edited
+        if let Some(name) = self.text_box_undo() {
+            return Some(name);
+        }
+        if self.swap_crop(true) {
+            return Some("Crop canvas".to_owned());
+        }
+        // recoloring, the fill open under the reticle is taken back first
+        if self.recolor_step_aside() {
+            return Some(recolor::STEP.to_owned());
+        }
+        // Liquify open: its last step taken back (past its first, it closes)
+        if let Some(name) = self.step_liquify(true) {
+            return name;
+        }
+        // an adjustment open on the layer: its changes taken back, or the step before it
+        if let Some(name) = self.step_adjusting(Self::undo_step, true) {
+            return name;
+        }
+        if self.quickshape_undo() {
+            return None;
+        }
+        // the step that kept Liquify's work: taken back, Liquify opens again with its steps
+        if let Some(name) = self.liquify_again(true) {
+            return name;
+        }
+        self.undo_step()
+    }
+
+    /// Undoes the last step (cloning, the source going back too); returns its name.
+    fn undo_step(&self) -> Option<String> {
+        // cloning, the source goes back to where it was before the stroke
+        self.shared.lock().adjust.puck_step(true);
+        self.edit(Canvas::undo);
+        self.shared.lock().canvas.as_deref().and_then(Canvas::redo_name)
+    }
+
+    /// Redoes the last step undone; returns what it was called, if it was named.
+    pub fn redo(&self) -> Option<String> {
+        if self.shared.lock().plugin_stepping > 0 {
+            return None;
+        }
+        if self.plugin_undo(false) == Some(true) {
+            return None;
+        }
+        self.await_pour();
+        self.shared.lock().end_reveal();
+        // transforming, nothing is redone until it ends
+        if self.shared.lock().transform.is_some() {
+            return None;
+        }
+        if let Some(name) = self.text_box_redo() {
+            return Some(name);
+        }
+        if self.swap_crop(false) {
+            return Some("Crop canvas".to_owned());
+        }
+        if let Some(name) = self.step_liquify(false) {
+            return name;
+        }
+        // an adjustment open on the layer, with nothing changed yet: the step after it
+        if let Some(name) = self.step_adjusting(Self::redo_step, false) {
+            return name;
+        }
+        if self.quickshape_redo() {
+            return None;
+        }
+        // Liquify undone past its first step, and nothing since: it opens again
+        if let Some(name) = self.liquify_again(false) {
+            return name;
+        }
+        // recoloring, the open fill steps aside and is made again over what comes back
+        let recoloring = self.recolor_step_aside();
+        let name = self.redo_step();
+        if recoloring {
+            self.recolor_again();
+        }
+        name
+    }
+
+    /// Redoes the last step undone (cloning, the source going forward too); returns its name.
+    fn redo_step(&self) -> Option<String> {
+        self.shared.lock().adjust.puck_step(false);
+        self.edit(Canvas::redo);
+        self.shared.lock().canvas.as_deref().and_then(Canvas::undo_name)
+    }
+
+    pub fn clear_layer(&self) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let current = st.doc.current();
+        st.finish_stroke();
+        st.settle();
+        // a plugin's layer: the strokes the selection takes (every one, with nothing selected) go
+        if st.plugin_layer_kind(current).is_some() {
+            if st.delete_taken_items(current) {
+                self.shared.frame(st);
+            }
+            return;
+        }
+        if st.doc.is_locked(current) || st.doc.layer(current).is_none_or(|l| l.drawn_from_data()) {
+            return;
+        }
+        // with a selection, only what is selected is cleared
+        if let Some(mask) = st.reach_selection() {
+            let Some(rect) = layer_ops::mask_rect(&mask) else { return };
+            let pixels = st.layer_part(current, rect);
+            if let (Some(mut pixels), Some(canvas)) = (pixels, st.canvas.as_mut()) {
+                for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&layer_ops::mask_part(&mask, rect)) {
+                    let keep = 255 - u16::from(m);
+                    px.iter_mut().for_each(|c| *c = ((u16::from(*c) * keep + 127) / 255) as u8);
+                }
+                canvas.write_layer_part(current, rect, pixels);
+                self.shared.frame(st);
+            }
+            return;
+        }
+        // the undo step keeps only what was painted, where the GPU can tell
+        st.flush();
+        let painted = match (st.canvas.as_ref(), st.gpu.as_ref()) {
+            (Some(canvas), Some(gpu)) => canvas.painted_boxes(gpu, &[current]).pop().flatten(),
+            _ => None,
+        };
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step("clear layer");
+            match painted {
+                Some(painted) => canvas.clear_layer_within(current, painted),
+                None => canvas.clear_layer(current),
+            }
+            self.shared.frame(st);
+        }
+    }
+
+    pub fn info(&self) -> CanvasInfo {
+        let st = self.shared.lock();
+        let sliders = st.shown_sliders();
+        CanvasInfo {
+            width: st.doc.width(),
+            dpi: st.doc.dpi,
+            height: st.doc.height(),
+            tool: st.tool,
+            size: sliders.size,
+            opacity: sliders.opacity,
+            brush_diameter: st.brush(st.tool).diameter(sliders.size) * st.brush_scale(),
+            // an open shape is kept, then undone; a plugin's artwork goes by its own steps
+            // Liquify open: its first step undone closes it
+            can_undo: st.plugin_steps().is_some_and(|(undo, _)| undo)
+                || st.liquify_open()
+                || st.canvas.as_deref().is_some_and(Canvas::can_undo)
+                || st.crop_undo.is_some()
+                || st.shape.is_some()
+                || st.adjust.touched()
+                || st.text_edit.as_ref().is_some_and(|e| e.has_step(true)),
+            // an open shape has only its own drags to redo
+            // Liquify open: only its own steps (and the step that kept it, once it came back by an
+            // undo) to redo
+            can_redo: if st.liquify_open() {
+                st.liquify_can_redo()
+            } else {
+                st.shape.as_deref().map_or_else(
+                    || {
+                        st.canvas.as_deref().is_some_and(Canvas::can_redo)
+                            || st.crop_redo_ready()
+                            || st.shape_to_redo()
+                            || st.liquify_redo_ready()
+                    },
+                    quickshape::ShapeEdit::can_redo,
+                ) || st.text_edit.as_ref().is_some_and(|e| e.has_step(false))
+                    || st.plugin_steps().is_some_and(|(_, redo)| redo)
+            },
+            zoom: st.view.map_or(1.0, |v| v.zoom()),
+            frames: st.frames,
+            frame_interval_ms: st.frame_interval_ms,
+            error: st.error.clone(),
+            revision: st.revision,
+        }
+    }
+}
+
+impl CanvasSession {
+    /// Undo or redo, after finishing any open stroke; done at once, so the document is current
+    /// when this returns.
+    fn edit(&self, f: fn(&mut Canvas)) {
+        // text being edited is kept first: it is the step undone
+        self.text_end(true);
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        // painting an adjustment on, undo and redo step through the strokes and it stays open
+        if st.adjusting && st.pencil {
+            st.restart_painted_on(Some(f));
+            st.flush();
+            st.revision += 1;
+            self.shared.frame(st);
+            return;
+        }
+        st.settle();
+        st.flush();
+        let before = st.canvas.as_ref().map(|c| (c.undo_step(), c.redo_step()));
+        if let Some(canvas) = st.canvas.as_mut() {
+            f(canvas);
+            st.flush();
+            // a stroke on a model's colour painted its roughness and metalness too; a tile's choice
+            // chooses again what was before (or after) it
+            if let Some(before) = before {
+                st.follow_joint_step(before);
+                st.follow_tile_step(before);
+                st.follow_look_step(before);
+                st.follow_layer_step(before);
+            }
+            st.sync_selection();
+            st.revision += 1;
+            self.shared.frame(st);
+        }
+    }
+}
+
+impl Drop for CanvasSession {
+    fn drop(&mut self) {
+        self.detach_window();
+        // a second display's thread too: it holds the state, which would stay with it, drawing
+        self.detach_projection();
+        // the autosave's thread, waiting for a change, ends
+        self.shared.nudge.close();
+    }
+}
+
+/// A place for a stroke's grain fixed to the canvas to start at, in tiles each way (0 to 1), of the
+/// stroke's `seed`: spread evenly over the tile by the seed's bits.
+pub(crate) fn grain_start(seed: u32) -> [f32; 2] {
+    let mix = |mut x: u32| {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb_352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846c_a68b);
+        x ^ (x >> 16)
+    };
+    let a = mix(seed);
+    let b = mix(a ^ 0x9e37_79b9);
+    [(a >> 8) as f32 / (1 << 24) as f32, (b >> 8) as f32 / (1 << 24) as f32]
+}
